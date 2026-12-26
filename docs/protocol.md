@@ -70,7 +70,7 @@ If the results do not match the reports, capture the Bluetooth traffic of the of
 - Is there a way to read the clock? None of the reviewed notes describes one.
 - Does the PRO schedule stay in the light after a power cut?
 - Does the Bluetooth address stay the same after a power cut?
-- Does the Plant 4.0 use the same messages as the Plant Pro 4.0?
+- Does the Plant 4.0 use the same control messages as the Plant Pro 4.0? The status request, the status format and the mode values match the reports. The control messages are not tested.
 
 ## Verified findings
 
@@ -100,7 +100,53 @@ All three `info` runs returned the same result. The connection worked without pa
 | `FFF2` | Characteristic | write, write-without-response | None |
 | `FFF3` | Characteristic | notify, write, write-without-response | `2902` |
 
-- `FFF0`, `FFF1` and `FFF2` match the reported table. The messages themselves are not tested yet.
+- `FFF0`, `FFF1` and `FFF2` match the reported table. The status messages are verified in the next section.
 - `FFF3` is not in the reported table, and its use is unknown. Do not write to it.
 - No characteristic supports reading, so the status needs notifications.
 - macOS can hide some standard services, such as Generic Access. The list on Linux may be longer.
+
+### 2026-12-26: status and mode values
+
+- **Light:** Plant 4.0. The firmware version is unknown. No status key is confirmed as the firmware version.
+- **Computer:** macOS 26.7, `bleak` 3.1.0.
+- **Test steps:**
+  1. Close the Fluval app.
+  2. Connect, subscribe to `FFF1`, write `D0 FF` to `FFF2` once with response, record the notifications for 5 seconds, and disconnect.
+  3. Set MANUAL in the app, change nothing else, close the app, and repeat step 2. Do the same for AUTO and PRO.
+  4. Compare all keys between the reads.
+
+**Mode**
+
+| Mode set in the app | Value of key 1 |
+| --- | --- |
+| MANUAL | 0 |
+| AUTO | 1 |
+| PRO | 2 |
+
+Only key 1 changed between the reads. All other bytes were identical. This also shows that the status request did not change any value in the status.
+
+**Status message**
+
+- The light replies to `D0 FF` with `D2` and one CBOR map, less than 0.1 seconds after the write.
+- The message was 144 bytes long and arrived in one notification on macOS. A split message was not observed. pyfluval joins the parts if the light splits a message, but this is tested only with synthetic data.
+- The light sent nothing else during the 5 seconds.
+- The map has 16 keys, 0 to 15, in this format:
+
+| Key | CBOR type | Notes |
+| --- | --- | --- |
+| 0 | Unsigned integer | Meaning not verified |
+| 1 | Unsigned integer | Mode, verified |
+| 2 | Boolean | Reported as power, not verified |
+| 3 to 7 | Unsigned integer | Reported as channel levels, not verified |
+| 8, 9 | 3 bytes | Not in the reported table |
+| 10 | 2 bytes | Not in the reported table |
+| 11, 12 | 5 bytes | Not in the reported table |
+| 13 | 85 bytes | Reported as the PRO schedule, not verified |
+| 14 | Unsigned integer | Not in the reported table |
+| 15 | 6 bytes | Not in the reported table |
+
+- No key is confirmed as a clock. All values except the mode were the same in reads several minutes apart, so the status does not appear to contain a running clock.
+- The values can contain the user's schedule. Do not publish a raw status.
+- In two of ten attempts, a 60-second scan did not find the light. The next attempt found it each time.
+
+**Command:** `pyfluval status` showed the correct mode on the light for MANUAL, AUTO and PRO. The hardware test also passed.

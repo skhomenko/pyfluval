@@ -37,8 +37,10 @@ Tests that need a real light use the `hardware` marker:
 They do not run by default, and never in CI. To run them:
 
 ```bash
-uv run pytest -m hardware
+PYFLUVAL_TEST_NAME=Plant4.0_XXXXXX uv run pytest -m hardware
 ```
+
+Replace the placeholder with the full name of your light. Without this variable, the tests are skipped.
 
 Rules for hardware tests:
 

@@ -26,7 +26,7 @@ systemd/         Service unit for Linux (Phase 4).
 | The monitor is part of the CLI | One package and one entry point are enough. `systemd` starts the command. |
 | Python 3.12 or later | It is a modern baseline that the target server can meet. CI tests each supported version. |
 | Standard library for CLI, config and logging | `argparse`, `tomllib` and `logging` cover the needs without more dependencies. |
-| `bleak` is the only planned runtime dependency | A CBOR library may be added in Phase 1 if the protocol needs it. |
+| `bleak` is the only runtime dependency | The status uses only a few CBOR types. A small decoder in `protocol.py` covers them and reports any other type as an error. A CBOR library is not needed. |
 
 ## Device identification
 

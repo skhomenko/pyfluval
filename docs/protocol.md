@@ -1,6 +1,6 @@
 # Protocol notes
 
-**Nothing in this document is verified by this project yet.** The information below comes from other open-source projects. Each item must be tested on a real light before pyfluval uses it for control.
+**Only the items in [Verified findings](#verified-findings) are verified by this project.** All other information comes from other open-source projects. Each item must be tested on a real light before pyfluval uses it for control.
 
 ## Sources
 
@@ -74,4 +74,33 @@ If the results do not match the reports, capture the Bluetooth traffic of the of
 
 ## Verified findings
 
-None yet. Add each result here with the date, light model, firmware version, and test steps. Do not include device addresses.
+Add each result here with the date, light model, firmware version, and test steps. Do not include device addresses.
+
+### 2026-12-26: scan and GATT services
+
+- **Light:** Plant 4.0. The firmware version is unknown, because these steps do not read it.
+- **Computer:** macOS 26.7, `bleak` 3.1.0.
+- **Test steps:** close the Fluval app, run `pyfluval scan`, then run `pyfluval info` twice by name and once by UUID. Nothing was written, and no notifications were enabled.
+
+**Scan**
+
+- The advertised name has the format `Plant4.0_XXXXXX`, with six hexadecimal digits.
+- The light does not advertise the `FFF0` service, so a scan cannot filter on it.
+- It advertises five other 16-bit service UUIDs, and manufacturer data with company ID `0xFFFF`. Both contain the six digits from the name, and probably the full Bluetooth address. Treat them as private data.
+- The light did not appear in every 10-second scan (signal about -74 dBm). With a 60-second limit, all three `info` runs found it. They took 3, 10 and 21 seconds.
+
+**GATT**
+
+All three `info` runs returned the same result. The connection worked without pairing.
+
+| UUID | Type | Properties | Descriptors |
+| --- | --- | --- | --- |
+| `FFF0` | Service | | |
+| `FFF1` | Characteristic | notify | `2902` |
+| `FFF2` | Characteristic | write, write-without-response | None |
+| `FFF3` | Characteristic | notify, write, write-without-response | `2902` |
+
+- `FFF0`, `FFF1` and `FFF2` match the reported table. The messages themselves are not tested yet.
+- `FFF3` is not in the reported table, and its use is unknown. Do not write to it.
+- No characteristic supports reading, so the status needs notifications.
+- macOS can hide some standard services, such as Generic Access. The list on Linux may be longer.

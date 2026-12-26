@@ -1,0 +1,104 @@
+"""Command line interface."""
+
+import argparse
+import asyncio
+import math
+import sys
+from collections.abc import Sequence
+
+from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
+from bleak.backends.service import BleakGATTServiceCollection
+from bleak.exc import BleakError
+
+from pyfluval import discovery
+
+
+def _positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise argparse.ArgumentTypeError("must be a finite number greater than 0")
+    return seconds
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pyfluval", description="Tools for Fluval aquarium lights over Bluetooth Low Energy."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    timeout = argparse.ArgumentParser(add_help=False)
+    timeout.add_argument(
+        "--timeout",
+        type=_positive_seconds,
+        default=discovery.DEFAULT_SCAN_TIME,
+        metavar="SECONDS",
+        help="scan time in seconds (default: %(default)s)",
+    )
+
+    commands.add_parser("scan", parents=[timeout], help="list Bluetooth devices in range")
+
+    info = commands.add_parser(
+        "info", parents=[timeout], help="connect to a device and list its GATT services"
+    )
+    selector = info.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--address", help="Bluetooth address, or the device UUID on macOS")
+    selector.add_argument("--name", help="full device name")
+    return parser
+
+
+def _print_device(device: BLEDevice, advertisement: AdvertisementData) -> None:
+    # repr() escapes control characters, because any nearby device can choose its name.
+    name = advertisement.local_name or device.name
+    print(repr(name) if name else "(no name)")
+    print(f"  Address: {device.address}")
+    print(f"  RSSI: {advertisement.rssi} dBm")
+    for uuid in advertisement.service_uuids:
+        print(f"  Service UUID: {uuid}")
+    for company_id, data in advertisement.manufacturer_data.items():
+        print(f"  Manufacturer data: 0x{company_id:04X}: {data.hex(' ')}")
+
+
+def _print_services(services: BleakGATTServiceCollection) -> None:
+    for service in services:
+        print(f"Service {service.uuid} ({service.description})")
+        for characteristic in service.characteristics:
+            print(f"  Characteristic {characteristic.uuid} ({characteristic.description})")
+            # bleak does not return the properties in a stable order.
+            print(f"    Properties: {', '.join(sorted(characteristic.properties))}")
+            for descriptor in characteristic.descriptors:
+                print(f"    Descriptor {descriptor.uuid} ({descriptor.description})")
+
+
+async def _run(args: argparse.Namespace) -> int:
+    if args.command == "scan":
+        devices = await discovery.scan(args.timeout)
+        if not devices:
+            print("No Bluetooth devices found.", file=sys.stderr)
+            return 1
+        for device, advertisement in devices:
+            _print_device(device, advertisement)
+        return 0
+
+    found = await discovery.find_device(
+        address=args.address, name=args.name, scan_time=args.timeout
+    )
+    if found is None:
+        print("Device not found. Is it on, in range, and not connected to an app?", file=sys.stderr)
+        return 1
+    _print_services(await discovery.list_services(found))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line interface and return the exit code."""
+    args = _build_parser().parse_args(argv)
+    try:
+        return asyncio.run(_run(args))
+    except TimeoutError:
+        print("Error: the Bluetooth connection timed out", file=sys.stderr)
+    except BleakError as error:
+        print(f"Error: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    return 1

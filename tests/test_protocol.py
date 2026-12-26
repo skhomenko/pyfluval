@@ -1,6 +1,7 @@
 import pytest
 
 from pyfluval.protocol import (
+    SET_PRO,
     STATUS_REQUEST,
     IncompleteMessageError,
     Mode,
@@ -14,6 +15,10 @@ STATUS = bytes.fromhex("d2 a6 00 0e 01 02 02 f5 03 19 01f4 08 43 010203 0d 58 18
 
 def test_status_request() -> None:
     assert STATUS_REQUEST == b"\xd0\xff"
+
+
+def test_set_pro() -> None:
+    assert SET_PRO == b"\xd1\xa1\x01\x02"
 
 
 def test_decode_status() -> None:

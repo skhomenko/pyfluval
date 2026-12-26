@@ -15,6 +15,11 @@ from pyfluval.protocol import Mode, ProtocolError
 
 DEVICE = BLEDevice("AA:BB:CC:DD:EE:FF", "Plant4.0_XXXXXX", None)
 PRO_STATUS = bytes.fromhex("d2 a3 01 02 02 f5 08 43 010203")
+MANUAL_STATUS = bytes.fromhex("d2 a3 01 00 02 f5 08 43 010203")
+MODE_ONLY_PRO = bytes.fromhex("d2 a1 01 02")
+
+REQUEST = b"\xd0\xff"
+PRO_COMMAND = b"\xd1\xa1\x01\x02"
 
 FLUVAL_SERVICE = "0000fff0-0000-1000-8000-00805f9b34fb"
 OTHER_SERVICE = "0000aaaa-0000-1000-8000-00805f9b34fb"
@@ -39,16 +44,21 @@ def make_services(*uuids: str) -> BleakGATTServiceCollection:
 
 
 class FakeLight:
-    """Stands in for BleakClient and sends ``reply`` after each write."""
+    """Stands in for BleakClient.
+
+    It sends the next item of ``replies`` after each write, or ``reply`` if none is left.
+    """
 
     def __init__(self) -> None:
         self.services = make_services(OTHER_SERVICE, FLUVAL_SERVICE)
         self.early: list[bytes] = []
         self.reply: list[bytes] = [PRO_STATUS]
+        self.replies: list[list[bytes]] = []
         self.connect_error: Exception | None = None
         self.write_error: Exception | None = None
         self.subscribe_hangs = False
         self.write_hangs = False
+        self.hangs_on: bytes | None = None
         self.calls: list[tuple[object, ...]] = []
         self._notify: Callable[[object, bytearray], None] | None = None
 
@@ -57,6 +67,11 @@ class FakeLight:
             raise self.connect_error
         self.calls.append(("connect",))
         return self
+
+    @property
+    def writes(self) -> list[object]:
+        assert all(call[2] == WRITE for call in self.calls if call[0] == "write")
+        return [call[3] for call in self.calls if call[0] == "write"]
 
     async def __aexit__(self, *_: object) -> None:
         self.calls.append(("disconnect",))
@@ -80,9 +95,9 @@ class FakeLight:
             ("write", characteristic.service_uuid, characteristic.uuid, data, response)
         )
         assert self._notify is not None
-        for part in self.reply:
+        for part in self.replies.pop(0) if self.replies else self.reply:
             self._notify(None, bytearray(part))
-        if self.write_hangs:
+        if self.write_hangs or data == self.hangs_on:
             await asyncio.Event().wait()
         if self.write_error:
             raise self.write_error
@@ -211,6 +226,89 @@ def test_status_command_reports_timeouts(
     assert message in capsys.readouterr().err
 
 
+def test_set_pro_sends_no_control_command_if_already_pro(light: FakeLight) -> None:
+    assert asyncio.run(client.set_pro(DEVICE)) is Mode.PRO
+    assert light.writes == [REQUEST]
+    assert light.calls[-1] == ("disconnect",)
+
+
+@pytest.mark.parametrize("mode", [0, 1, 7])
+def test_set_pro_writes_once_and_confirms(light: FakeLight, mode: int) -> None:
+    before = bytes([0xD2, 0xA2, 0x01, mode, 0x02, 0xF5])
+    light.replies = [[before], [MODE_ONLY_PRO], [PRO_STATUS]]
+    assert asyncio.run(client.set_pro(DEVICE)) == mode
+    assert light.calls == [
+        ("connect",),
+        ("subscribe", FLUVAL_SERVICE, NOTIFY),
+        ("write", FLUVAL_SERVICE, WRITE, REQUEST, True),
+        ("write", FLUVAL_SERVICE, WRITE, PRO_COMMAND, True),
+        ("write", FLUVAL_SERVICE, WRITE, REQUEST, True),
+        ("disconnect",),
+    ]
+
+
+def test_set_pro_does_not_accept_the_mode_only_message_as_confirmation(light: FakeLight) -> None:
+    light.replies = [[MANUAL_STATUS], [], [MODE_ONLY_PRO, MANUAL_STATUS]]
+    with pytest.raises(ProtocolError, match="did not change to PRO mode"):
+        asyncio.run(client.set_pro(DEVICE))
+    assert light.writes == [REQUEST, PRO_COMMAND, REQUEST]
+
+
+@pytest.mark.parametrize(
+    ("hangs_on", "replies", "message", "writes"),
+    [
+        (PRO_COMMAND, [[MANUAL_STATUS]], "confirm the PRO command", [REQUEST, PRO_COMMAND]),
+        (None, [[MANUAL_STATUS], [], []], "complete status", [REQUEST, PRO_COMMAND, REQUEST]),
+    ],
+)
+def test_set_pro_does_not_repeat_the_command_after_a_timeout(
+    light: FakeLight,
+    hangs_on: bytes | None,
+    replies: list[list[bytes]],
+    message: str,
+    writes: list[bytes],
+) -> None:
+    light.hangs_on = hangs_on
+    light.replies = replies
+    with pytest.raises(TimeoutError, match=message):
+        asyncio.run(client.set_pro(DEVICE, response_time=0.01))
+    assert light.writes == writes
+    assert light.calls[-1] == ("disconnect",)
+
+
+@pytest.mark.parametrize(
+    ("replies", "output"),
+    [
+        ([[PRO_STATUS]], "Mode: PRO (already set)\n"),
+        ([[MANUAL_STATUS], [MODE_ONLY_PRO], [PRO_STATUS]], "Mode: PRO (was MANUAL)\n"),
+    ],
+)
+def test_mode_pro_command(
+    light: FakeLight, capsys: pytest.CaptureFixture[str], replies: list[list[bytes]], output: str
+) -> None:
+    light.replies = replies
+    assert cli.main(["mode", "pro", "--name", "Plant4.0_XXXXXX"]) == 0
+    assert capsys.readouterr().out == output
+
+
+def test_mode_pro_command_reports_failed_confirmation(
+    light: FakeLight, capsys: pytest.CaptureFixture[str]
+) -> None:
+    light.reply = [MANUAL_STATUS]
+    assert cli.main(["mode", "pro", "--name", "Plant4.0_XXXXXX"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Error: The light did not change to PRO mode. Its mode is MANUAL" in captured.err
+
+
+@pytest.mark.parametrize("arguments", [[], ["manual"], ["auto"]])
+def test_mode_command_accepts_only_pro(light: FakeLight, arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["mode", *arguments, "--name", "Plant4.0_XXXXXX"])
+    assert error.value.code == 2
+    assert light.calls == []
+
+
 @pytest.mark.hardware
 def test_read_status_from_light() -> None:
     """Write one status request to the light. This does not change the mode or any setting."""
@@ -224,3 +322,19 @@ def test_read_status_from_light() -> None:
         return (await client.read_status(device)).mode
 
     assert isinstance(asyncio.run(read()), Mode)
+
+
+@pytest.mark.hardware
+def test_set_pro_on_light() -> None:
+    """Write the PRO command to the light if it is not in PRO mode. The light stays in PRO mode."""
+    name = os.environ.get("PYFLUVAL_TEST_NAME")
+    if not name or os.environ.get("PYFLUVAL_TEST_SET_PRO") != "1":
+        pytest.skip("Set PYFLUVAL_TEST_NAME, and PYFLUVAL_TEST_SET_PRO=1 to allow a mode change")
+
+    async def set_and_read() -> Mode | int:
+        device = await discovery.find_device(name=name, scan_time=60)
+        assert device is not None, "Light not found"
+        await client.set_pro(device)
+        return (await client.read_status(device)).mode
+
+    assert asyncio.run(set_and_read()) is Mode.PRO

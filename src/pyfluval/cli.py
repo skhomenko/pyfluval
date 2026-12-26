@@ -50,6 +50,10 @@ def _build_parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "status", parents=[timeout, device], help="connect to a light and show its mode"
     )
+    mode = commands.add_parser(
+        "mode", parents=[timeout, device], help="connect to a light and set its mode"
+    )
+    mode.add_argument("mode", choices=["pro"], help="the mode to set")
     return parser
 
 
@@ -76,9 +80,17 @@ def _print_services(services: BleakGATTServiceCollection) -> None:
                 print(f"    Descriptor {descriptor.uuid} ({descriptor.description})")
 
 
+def _mode_name(mode: Mode | int) -> str:
+    return mode.name if isinstance(mode, Mode) else f"unknown ({mode})"
+
+
 def _print_status(status: Status) -> None:
-    mode = status.mode
-    print(f"Mode: {mode.name if isinstance(mode, Mode) else f'unknown ({mode})'}")
+    print(f"Mode: {_mode_name(status.mode)}")
+
+
+def _print_mode_change(previous: Mode | int) -> None:
+    detail = "already set" if previous == Mode.PRO else f"was {_mode_name(previous)}"
+    print(f"Mode: PRO ({detail})")
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -99,8 +111,10 @@ async def _run(args: argparse.Namespace) -> int:
         return 1
     if args.command == "info":
         _print_services(await discovery.list_services(found))
-    else:
+    elif args.command == "status":
         _print_status(await client.read_status(found))
+    else:
+        _print_mode_change(await client.set_pro(found))
     return 0
 
 

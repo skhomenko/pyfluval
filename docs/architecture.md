@@ -48,6 +48,8 @@ If the mode is already PRO, the monitor sends no control command.
 
 ## Open questions
 
+- Should the monitor require an address or UUID? A name selects the first device that matches, so a second light with the same name could receive the commands. Decide this before the monitor writes to a light without a user present. An address prevents this mistake, but it does not prove the identity of the device.
+- The light loses the correct time in a power cut, but it can stay in PRO mode (see [protocol.md](protocol.md)). The status does not show the clock, so a check of the mode does not detect this. When should the monitor set the clock: after each time the light was unavailable, at a fixed interval, or both?
 - How does the monitor tell a power cut from a user who selected MANUAL on purpose? Should it restore PRO in both cases?
 - How often can the monitor connect without disturbing use of the mobile app?
 

@@ -2,7 +2,7 @@
 
 A Python library and command line tool to control Fluval aquarium lights over Bluetooth Low Energy (BLE), without the official mobile app.
 
-> **Status: early development.** pyfluval can find a light and list its GATT services. It cannot read the status or control the light yet.
+> **Status: early development.** pyfluval can find a light, list its GATT services, and read its mode. It cannot control the light yet.
 
 ## Why
 
@@ -27,9 +27,15 @@ uv run pyfluval info --name Plant4.0_XXXXXX
 uv run pyfluval info --address AA:BB:CC:DD:EE:FF
 ```
 
-- `scan` runs for 30 seconds. `info` scans for up to 30 seconds and stops when it finds the light. Use `--timeout SECONDS` to change this.
-- Close the Fluval app before you run `info`.
-- These commands do not write to the light.
+Show the current mode of a light (MANUAL, AUTO or PRO):
+
+```bash
+uv run pyfluval status --name Plant4.0_XXXXXX
+```
+
+- `scan` runs for 30 seconds. `info` and `status` scan for up to 30 seconds and stop when they find the light. Use `--timeout SECONDS` to change this. If the light is not found, try again with `--timeout 60`.
+- Close the Fluval app before you run `info` or `status`.
+- `scan` and `info` do not write to the light. `status` writes a two-byte request that asks for the status. It does not change any setting.
 - The `scan` output contains private data. Before you share it, remove the device names, addresses, service UUIDs and manufacturer data. On the Plant 4.0, the last two also contain digits that identify the light.
 
 ### macOS
@@ -39,10 +45,9 @@ uv run pyfluval info --address AA:BB:CC:DD:EE:FF
 
 ### Planned commands
 
-These commands do not exist yet:
+This command does not exist yet:
 
 ```bash
-pyfluval status
 pyfluval mode pro
 ```
 
@@ -55,7 +60,7 @@ pyfluval mode pro
 
 ## Supported devices
 
-None yet. The first target is the Fluval Plant 4.0. The light accepts only one Bluetooth connection at a time, according to other projects, so the mobile app and pyfluval will have to take turns.
+The first target is the Fluval Plant 4.0. Reading the mode is tested on one light of this model. Control is not supported yet. The light accepts only one Bluetooth connection at a time, according to other projects, so the mobile app and pyfluval will have to take turns.
 
 ## Development
 

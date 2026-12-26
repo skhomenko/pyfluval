@@ -11,7 +11,8 @@ from bleak.backends.scanner import AdvertisementData
 from bleak.backends.service import BleakGATTServiceCollection
 from bleak.exc import BleakError
 
-from pyfluval import discovery
+from pyfluval import client, discovery
+from pyfluval.protocol import Mode, ProtocolError, Status
 
 
 def _positive_seconds(value: str) -> float:
@@ -38,12 +39,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("scan", parents=[timeout], help="list Bluetooth devices in range")
 
-    info = commands.add_parser(
-        "info", parents=[timeout], help="connect to a device and list its GATT services"
-    )
-    selector = info.add_mutually_exclusive_group(required=True)
+    device = argparse.ArgumentParser(add_help=False)
+    selector = device.add_mutually_exclusive_group(required=True)
     selector.add_argument("--address", help="Bluetooth address, or the device UUID on macOS")
     selector.add_argument("--name", help="full device name")
+
+    commands.add_parser(
+        "info", parents=[timeout, device], help="connect to a device and list its GATT services"
+    )
+    commands.add_parser(
+        "status", parents=[timeout, device], help="connect to a light and show its mode"
+    )
     return parser
 
 
@@ -70,6 +76,11 @@ def _print_services(services: BleakGATTServiceCollection) -> None:
                 print(f"    Descriptor {descriptor.uuid} ({descriptor.description})")
 
 
+def _print_status(status: Status) -> None:
+    mode = status.mode
+    print(f"Mode: {mode.name if isinstance(mode, Mode) else f'unknown ({mode})'}")
+
+
 async def _run(args: argparse.Namespace) -> int:
     if args.command == "scan":
         devices = await discovery.scan(args.timeout)
@@ -86,7 +97,10 @@ async def _run(args: argparse.Namespace) -> int:
     if found is None:
         print("Device not found. Is it on, in range, and not connected to an app?", file=sys.stderr)
         return 1
-    _print_services(await discovery.list_services(found))
+    if args.command == "info":
+        _print_services(await discovery.list_services(found))
+    else:
+        _print_status(await client.read_status(found))
     return 0
 
 
@@ -95,9 +109,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         return asyncio.run(_run(args))
-    except TimeoutError:
-        print("Error: the Bluetooth connection timed out", file=sys.stderr)
-    except BleakError as error:
+    except TimeoutError as error:
+        print(f"Error: {str(error) or 'the Bluetooth connection timed out'}", file=sys.stderr)
+    except (BleakError, ProtocolError) as error:
         print(f"Error: {error}", file=sys.stderr)
     except KeyboardInterrupt:
         return 130

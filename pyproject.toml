@@ -29,6 +29,20 @@ Issues = "https://github.com/skhomenko/pyfluval/issues"
 [dependency-groups]
 dev = ["mypy>=2.5", "pytest>=9.2", "ruff>=0.17.8"]
 
+# Git-ignored files are still packaged by default. Keep this list in line with .gitignore.
+[tool.uv.build-backend]
+source-exclude = [
+    ".env",
+    ".env.*",
+    "pyfluval.toml",
+    "captures",
+    "*.btsnoop",
+    "*.cfa",
+    "*.pcap",
+    "*.pcapng",
+    "btsnoop_hci.log*",
+]
+
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
@@ -37,6 +51,7 @@ src = ["src", "tests"]
 select = ["ASYNC", "B", "E", "F", "I", "RUF", "SIM", "UP", "W"]
 
 [tool.mypy]
+python_version = "3.12"
 strict = true
 files = ["src", "tests"]
 

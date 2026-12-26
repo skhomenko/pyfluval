@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Tool caches
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Local configuration and secrets
+.env
+.env.*
+/pyfluval.toml
+
+# Bluetooth captures: these can contain device addresses and other private data
+captures/
+*.btsnoop
+*.cfa
+*.pcap
+*.pcapng
+btsnoop_hci.log*

@@ -42,11 +42,19 @@ PYFLUVAL_TEST_NAME=Plant4.0_XXXXXX uv run pytest -m hardware
 
 Replace the placeholder with the full name of your light. Without this variable, the tests are skipped.
 
+The test that can change the light needs a second variable, so that it does not run by accident:
+
+```bash
+PYFLUVAL_TEST_NAME=Plant4.0_XXXXXX PYFLUVAL_TEST_SET_PRO=1 uv run pytest -m hardware
+```
+
+It sets PRO mode if needed and leaves the light in PRO mode. To test the change, set MANUAL in the app first.
+
 Rules for hardware tests:
 
 - Do not change the schedule, intensity or colour settings.
 - State clearly in the test when it writes to the light.
-- Restore the original mode at the end of the test.
+- A test that changes the light needs its own environment variable. State clearly in which mode the test leaves the light.
 - Close the Fluval app first. The light is reported to accept only one connection.
 
 ## Protocol changes

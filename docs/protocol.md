@@ -66,11 +66,12 @@ If the results do not match the reports, capture the Bluetooth traffic of the of
 
 ## Open questions
 
-- Does the light keep the correct time after a power cut? PRO mode follows a schedule, so a wrong clock could make the light run at the wrong time, even in PRO mode. The official app may set the clock when it connects, and recovery may need to do the same.
-- Is there a way to read the clock? None of the reviewed notes describes one.
-- Does the PRO schedule stay in the light after a power cut?
-- Does the Bluetooth address stay the same after a power cut?
-- Does the Plant 4.0 use the same control messages as the Plant Pro 4.0? The status request, the status format and the mode values match the reports. The control messages are not tested.
+- What time does the clock have after a power cut? It was wrong after a cut of about 5 minutes. A reset to midnight fits the result, but it is not proven. Shorter and longer cuts are not tested.
+- Is there a way to read the clock? None of the reviewed notes describes one, and the status does not appear to contain it. Without it, a program cannot detect a wrong clock.
+- Can a power cut change the mode? The mode stayed PRO in one test. Pressing the power button changed it to MANUAL.
+- What does key 2 mean? It is reported as power, but it was false while the light was on in PRO mode.
+- How accurate is the clock after the clock command? Only the light output at one time of day was checked. The weekday value was tested only on a Saturday.
+- Does the Bluetooth address stay the same after a power cut? The name and the macOS UUID stayed the same. The real address can only be checked on Linux.
 
 ## Verified findings
 
@@ -150,3 +151,51 @@ Only key 1 changed between the reads. All other bytes were identical. This also 
 - In two of ten attempts, a 60-second scan did not find the light. The next attempt found it each time.
 
 **Command:** `pyfluval status` showed the correct mode on the light for MANUAL, AUTO and PRO. The hardware test also passed.
+
+### 2026-12-26: PRO command
+
+- **Light:** Plant 4.0. The firmware version is unknown.
+- **Computer:** macOS 26.7, `bleak` 3.1.0.
+- **Test steps:**
+  1. Set MANUAL in the app and close the app.
+  2. Read the status, write `D1 A1 01 02` to `FFF2` once with response, and read the status again.
+  3. Compare all keys, and check the mode and the schedule in the app.
+
+**Results**
+
+- The mode changed from MANUAL to PRO. No other key changed, and the app showed PRO with the same schedule.
+- About 1 ms after the write was confirmed, the light sent `D2 A1 01 02`: a status that contains only the mode. This is not the reply to a status request, so pyfluval does not use it as confirmation.
+- `pyfluval mode pro` also changed the light from MANUAL to PRO later on the same day, and only key 1 changed. When the light was already in PRO mode, the command reported this and sent only the status request.
+- The MANUAL and AUTO commands are not tested.
+
+**PRO schedule**
+
+Key 13 is the PRO schedule. Its values matched the schedule in the app. The first byte is the number of time points. Each time point has 7 bytes: hour, minute, and five levels in percent, in the order pink, blue, cold white, white, warm white.
+
+### 2026-12-26: power cut and clock
+
+- **Light and computer:** the same as in the previous section.
+- **Test steps:**
+  1. With the light in PRO mode, read the status and close the app.
+  2. Unplug the light for about 5 minutes and plug it in again. Keep the app closed until the end of the test.
+  3. Find the light by name and by UUID, read the status, and compare all keys. Compare the light output with the schedule.
+  4. Press the power button once and read the status.
+  5. Run `pyfluval mode pro`, read the status, and check the light output.
+  6. Write the current local time to `FFF2` once with response, read the status, and check the light output.
+
+| Moment | Mode | Key 2 | Power button | Light output |
+| --- | --- | --- | --- | --- |
+| Before the power cut | PRO | true | Not recorded | Not recorded |
+| After the power cut | PRO | true | Green | Off, but the schedule required a bright light |
+| After one press of the power button | MANUAL | false | Red | Off |
+| After `pyfluval mode pro` | PRO | false | Green | Off |
+| After the clock command | PRO | false | Green before the command | Bright |
+
+**Results**
+
+- **Mode:** it stayed PRO after the power cut. The press of the power button changed it to MANUAL.
+- **Schedule:** it stayed in the light. No key changed after the power cut.
+- **Identification:** the light had the same name and the same macOS UUID.
+- **Clock:** the light did not keep the correct time. Setting PRO mode did not repair the output. The clock command did.
+- **Clock command:** `CD`, then year minus 2000, month, day, ISO weekday (Monday is 1), hour, minute and second, each as one byte. For example, 2026-10-07 19:42:00 is `CD 1A 0A 07 03 13 2A 00`. The light confirmed the write, sent no notification in the next 3 seconds, and changed no key in the status.
+- **Recovery:** in this test, PRO mode alone was not enough. Recovery must also set the clock. pyfluval does not do this yet.

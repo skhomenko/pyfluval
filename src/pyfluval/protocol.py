@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 STATUS_REQUEST = b"\xd0\xff"
+SET_PRO = b"\xd1\xa1\x01\x02"
 
 _STATUS_HEADER = 0xD2
 _MODE_KEY = 1

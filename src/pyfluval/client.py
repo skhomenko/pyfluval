@@ -1,9 +1,10 @@
 """Connect to a light and exchange messages."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, tzinfo
 
 from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -18,6 +19,7 @@ from pyfluval.protocol import (
     Status,
     decode_status,
     encode_clock,
+    mode_name,
 )
 
 SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
@@ -25,6 +27,8 @@ NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
 WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
 
 DEFAULT_RESPONSE_TIME = 10.0
+
+_logger = logging.getLogger(__name__)
 
 
 class _Connection:
@@ -76,6 +80,25 @@ class _Connection:
                 continue
             return status
 
+    async def set_pro(self) -> None:
+        """Send the PRO command once, and read the status to confirm the change."""
+        await self.write(SET_PRO, "PRO command")
+        _logger.info("event=pro_sent")
+        mode = (await self.read_status(skip_mode_only=True)).mode
+        if mode != Mode.PRO:
+            raise ProtocolError(
+                f"The light did not change to PRO mode. Its mode is {mode_name(mode)}"
+            )
+        _logger.info("event=pro_confirmed")
+
+    async def set_clock(self, time_zone: tzinfo | None = None) -> datetime:
+        """Send the current time once and return it. The default is the zone of this computer."""
+        # Scanning and connecting can take many seconds, so take the time only now.
+        # The command has no fractions of a second.
+        now = datetime.now().astimezone(time_zone).replace(microsecond=0)
+        await self.write(encode_clock(now), "clock command")
+        return now
+
 
 @asynccontextmanager
 async def _connect(device: BLEDevice, response_time: float) -> AsyncIterator[_Connection]:
@@ -116,11 +139,7 @@ async def set_pro(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_TIM
         await connection.subscribe()
         previous = (await connection.read_status()).mode
         if previous != Mode.PRO:
-            await connection.write(SET_PRO, "PRO command")
-            mode = (await connection.read_status(skip_mode_only=True)).mode
-            if mode != Mode.PRO:
-                name = mode.name if isinstance(mode, Mode) else f"unknown ({mode})"
-                raise ProtocolError(f"The light did not change to PRO mode. Its mode is {name}")
+            await connection.set_pro()
         return previous
 
 
@@ -134,8 +153,28 @@ async def sync_clock(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_
     ``ProtocolError`` if the device has no Fluval service or the year does not fit in the command.
     """
     async with _connect(device, response_time) as connection:
-        # Scanning and connecting can take many seconds, so take the time only now.
-        # The command has no fractions of a second.
-        now = datetime.now().astimezone().replace(microsecond=0)
-        await connection.write(encode_clock(now), "clock command")
-        return now
+        return await connection.set_clock()
+
+
+async def repair(
+    device: BLEDevice,
+    time_zone: tzinfo,
+    *,
+    restore_pro: bool = True,
+    response_time: float = DEFAULT_RESPONSE_TIME,
+) -> None:
+    """Set PRO mode if needed and set the clock, in one connection.
+
+    The clock gets the current time in ``time_zone``, also if ``restore_pro`` is false and the
+    light stays in another mode. Each command is sent once and never repeated. This logs each
+    action when it is done, so that the log is complete if a later step fails.
+    Raise the same errors as ``set_pro`` and ``sync_clock``.
+    """
+    async with _connect(device, response_time) as connection:
+        await connection.subscribe()
+        mode = (await connection.read_status()).mode
+        _logger.info("event=mode_read mode=%r", mode_name(mode))
+        if mode != Mode.PRO and restore_pro:
+            await connection.set_pro()
+        sent = await connection.set_clock(time_zone)
+        _logger.info("event=clock_sent time=%s", sent.isoformat())

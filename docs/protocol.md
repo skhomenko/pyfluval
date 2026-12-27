@@ -228,3 +228,24 @@ In the first two tests, `clock sync` subscribed to `FFF1` before the write. In t
 - The light applies the clock command without a subscription to notifications.
 - No status key changed after the power cut or after the clock command. The mode and the schedule stayed the same.
 - The light output was checked by eye. The exact time of the clock is not verified.
+
+### 2026-12-27: `pyfluval monitor --once`
+
+- **Light:** Plant 4.0. The firmware version is unknown.
+- **Computer:** macOS, selected by the macOS UUID. Not tested on Linux.
+- **Test steps:**
+  1. Close the Fluval app. With the light in PRO mode, read the status, run `pyfluval monitor --once`, and read the status again.
+  2. Set MANUAL in the app, close the app, and repeat step 1.
+  3. Compare all keys between the reads.
+
+| Mode before | Commands sent | Mode after | Changed keys |
+| --- | --- | --- | --- |
+| PRO | Clock | PRO | None |
+| MANUAL | PRO, then clock | PRO | Only key 1 |
+
+**Results**
+
+- Both cycles succeeded in one connection. In MANUAL mode, the light confirmed PRO about 0.1 seconds after the command, and the whole exchange took less than 0.3 seconds after the first status.
+- After the MANUAL test, the light output matched the schedule. This was checked by eye.
+- The first attempt of step 1 did not find the light in the 30-second scan. The command reported this, sent nothing, and returned exit code 1. The next attempt found the light after about 18 seconds.
+- Not tested yet: the continuous monitor, and recovery after a power cut.

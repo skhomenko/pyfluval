@@ -2,7 +2,7 @@
 
 A Python library and command line tool to control Fluval aquarium lights over Bluetooth Low Energy (BLE), without the official mobile app.
 
-> **Status: early development.** pyfluval can find a light, list its GATT services, read its mode, set PRO mode, and set its clock. You must run the commands yourself: the automatic recovery after a power cut does not exist yet.
+> **Status: early development.** pyfluval can find a light, list its GATT services, read its mode, set PRO mode, and set its clock. `pyfluval monitor` does the repair after a power cut automatically while it runs. A `systemd` unit that starts it at boot does not exist yet.
 
 ## Why
 
@@ -55,7 +55,36 @@ uv run pyfluval clock sync --name Plant4.0_XXXXXX
 - `--name` selects the first device with that name. If another device in range could use the same name, use `--address`.
 - The `scan` output contains private data. Before you share it, remove the device names, addresses, service UUIDs and manufacturer data. On the Plant 4.0, the last two also contain digits that identify the light.
 
+### Monitor
+
+`pyfluval monitor` runs until you stop it, and keeps the light in PRO mode with the correct clock. Copy [pyfluval.example.toml](pyfluval.example.toml) to `pyfluval.toml` and set the address and the time zone of your light. Then run:
+
+```bash
+uv run pyfluval monitor --config pyfluval.toml
+```
+
+To run one cycle and exit, add `--once`. The exit code is 0 if the cycle succeeded, 1 if it failed, and 2 if the configuration is not valid.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `address` | Required | Bluetooth address, or the UUID on macOS. A name is not accepted, because another device can use the same name. |
+| `time_zone` | Required | Time zone of the light, such as `America/Toronto`. The monitor does not use the time zone of the computer. |
+| `interval` | `3600` | Seconds between a successful cycle and the next one, at least 60. |
+| `restore_pro` | `true` | Set PRO mode if the light is in another mode. |
+| `retry_delay` | `30` | Seconds before the first retry after a failure. The delay doubles after each failure in a row. |
+| `retry_limit` | `600` | Longest delay before a retry, in seconds. |
+
+- The first cycle starts immediately. Each cycle connects, sets PRO mode if needed, sets the clock, and disconnects.
+- **Recovery time:** the monitor cannot detect a wrong clock. If the power cut ends before the next cycle, the light can be wrong for up to one `interval`. If a cycle failed during the power cut, the next attempt comes after `retry_limit` at the latest, plus the time to find the light.
+- **Manual changes:** with `restore_pro = true`, the monitor also reverses MANUAL or AUTO mode that you selected on purpose, in the app or with the power button. Set it to `false` to keep your selection. The monitor then only sets the clock.
+- **Fluval app:** the monitor cannot find the light while the app is connected to it. It tries again later.
+- **Time:** the clock of the computer must be correct. Summer time changes are applied at the next cycle.
+- **Time zone data:** this comes from the operating system. On Linux, it is in the `tzdata` package.
+- **Log:** the monitor writes `event=...` lines to standard error, and stops cleanly on SIGTERM and Ctrl+C. Error messages can contain the Bluetooth address, so check the log before you share it.
+
 ### Time zone
+
+This section is about `clock sync`. The monitor uses its own `time_zone` setting.
 
 The light has no time zone. `clock sync` sends the local time of the computer, so the computer must use the time zone of the light. Servers often use UTC. On Linux, check the time zone with `timedatectl`. To use another time zone for one command, set `TZ`:
 

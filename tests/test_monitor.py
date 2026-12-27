@@ -1,0 +1,264 @@
+import asyncio
+import logging
+import os
+import signal
+from collections.abc import Callable
+from datetime import UTC, datetime, tzinfo
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
+
+import pytest
+from bleak.exc import BleakError
+
+from conftest import (
+    CLOCK_COMMAND,
+    DEVICE,
+    FLUVAL_SERVICE,
+    MANUAL_STATUS,
+    MODE_ONLY_PRO,
+    NOTIFY,
+    PRO_COMMAND,
+    PRO_STATUS,
+    REQUEST,
+    WRITE,
+    FakeLight,
+)
+from pyfluval import cli, client, discovery, monitor
+from pyfluval.config import Config
+
+TORONTO = ZoneInfo("America/Toronto")
+CONFIG = Config(address=DEVICE.address, time_zone=TORONTO)
+
+
+@pytest.fixture(autouse=True)
+def log(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.INFO)
+    return caplog
+
+
+@pytest.fixture
+def set_time(light: FakeLight, monkeypatch: pytest.MonkeyPatch) -> Callable[[datetime], None]:
+    """Set the current time, and record when it is read."""
+
+    def set_to(moment: datetime) -> None:
+        class Now:
+            def astimezone(self, time_zone: tzinfo) -> datetime:
+                light.calls.append(("read the time",))
+                return moment.astimezone(time_zone)
+
+        monkeypatch.setattr(client, "datetime", MagicMock(now=Now))
+
+    set_to(datetime(2026, 10, 7, 23, 42, 0, 999_999, UTC))  # 19:42:00 in Toronto
+    return set_to
+
+
+def stop() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], list[float]]:
+    """Replace the waits. Stop the monitor during the wait with the given number."""
+
+    def stop_at(count: int) -> list[float]:
+        delays: list[float] = []
+
+        async def sleep(delay: float) -> None:
+            delays.append(delay)
+            if len(delays) == count:
+                stop()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        return delays
+
+    return stop_at
+
+
+def run_once(config: Config = CONFIG) -> bool:
+    return asyncio.run(monitor.run(config, once=True))
+
+
+@pytest.mark.usefixtures("set_time")
+def test_already_pro_only_sets_the_clock(light: FakeLight, log: pytest.LogCaptureFixture) -> None:
+    assert run_once()
+    assert light.calls == [
+        ("connect",),
+        ("subscribe", FLUVAL_SERVICE, NOTIFY),
+        ("write", FLUVAL_SERVICE, WRITE, REQUEST, True),
+        ("read the time",),
+        ("write", FLUVAL_SERVICE, WRITE, CLOCK_COMMAND, True),
+        ("disconnect",),
+    ]
+    assert log.messages[1:] == [
+        "event=mode_read mode='PRO'",
+        "event=clock_sent time=2026-10-07T19:42:00-04:00",
+        "event=cycle_succeeded",
+    ]
+
+
+@pytest.mark.usefixtures("set_time")
+def test_manual_is_restored_in_the_same_connection(
+    light: FakeLight, log: pytest.LogCaptureFixture
+) -> None:
+    light.replies = [[MANUAL_STATUS], [MODE_ONLY_PRO], [PRO_STATUS]]
+    assert run_once()
+    assert light.writes == [REQUEST, PRO_COMMAND, REQUEST, CLOCK_COMMAND]
+    assert [call[0] for call in light.calls].count("connect") == 1
+    assert log.messages[1:5] == [
+        "event=mode_read mode='MANUAL'",
+        "event=pro_sent",
+        "event=pro_confirmed",
+        "event=clock_sent time=2026-10-07T19:42:00-04:00",
+    ]
+
+
+@pytest.mark.usefixtures("set_time")
+def test_restore_disabled_still_sets_the_clock(light: FakeLight) -> None:
+    light.reply = [MANUAL_STATUS]
+    assert run_once(Config(address=DEVICE.address, time_zone=TORONTO, restore_pro=False))
+    assert light.writes == [REQUEST, CLOCK_COMMAND]
+
+
+def test_failed_restore_sends_the_command_once(
+    light: FakeLight, log: pytest.LogCaptureFixture
+) -> None:
+    light.reply = [MANUAL_STATUS]
+    assert not run_once()
+    assert light.writes == [REQUEST, PRO_COMMAND, REQUEST]
+    assert "did not change to PRO mode" in log.text
+
+
+@pytest.mark.parametrize(
+    ("moment", "local"),
+    [
+        # Summer time starts on 2026-03-08 and ends on 2026-11-01 in Toronto.
+        (datetime(2026, 3, 8, 6, 59, 59, tzinfo=UTC), "cd 1a 03 08 07 01 3b 3b"),
+        (datetime(2026, 3, 8, 7, 0, 0, tzinfo=UTC), "cd 1a 03 08 07 03 00 00"),
+        (datetime(2026, 11, 1, 5, 59, 59, tzinfo=UTC), "cd 1a 0b 01 07 01 3b 3b"),
+        (datetime(2026, 11, 1, 6, 0, 0, tzinfo=UTC), "cd 1a 0b 01 07 01 00 00"),
+    ],
+)
+def test_clock_follows_summer_time(
+    light: FakeLight, set_time: Callable[[datetime], None], moment: datetime, local: str
+) -> None:
+    set_time(moment)
+    assert run_once()
+    assert light.writes[-1] == bytes.fromhex(local)
+
+
+def test_missing_light_is_retried_with_a_limited_delay(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    waits: Callable[[int], list[float]],
+    log: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(discovery, "find_device", AsyncMock(return_value=None))
+    delays = waits(7)
+    assert asyncio.run(monitor.run(CONFIG))
+    assert delays == [30, 60, 120, 240, 480, 600, 600]
+    assert light.calls == []
+    assert log.messages[1:3] == ["event=light_not_found", "event=waiting next_attempt_seconds=30"]
+    assert log.messages[-1] == "event=stopped"
+    assert all(record.exc_info is None for record in log.records)
+
+
+def test_success_resets_the_retry_delay(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, waits: Callable[[int], list[float]]
+) -> None:
+    found = [None, None, DEVICE, None, None]
+    find = AsyncMock(side_effect=found)
+    monkeypatch.setattr(discovery, "find_device", find)
+    delays = waits(len(found))
+    assert asyncio.run(monitor.run(CONFIG))
+    assert delays == [30, 60, 3600, 30, 60]
+    find.assert_awaited_with(address=DEVICE.address)
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (TimeoutError(), "the Bluetooth connection timed out"),
+        (BleakError("failed"), "failed"),
+        (BleakError(), "BleakError"),
+        (FileNotFoundError(2, "No such file"), "No such file"),
+    ],
+)
+def test_connection_failure_is_logged_without_a_traceback(
+    light: FakeLight, log: pytest.LogCaptureFixture, error: Exception, reason: str
+) -> None:
+    light.connect_error = error
+    assert not run_once()
+    assert log.records[-1].levelno == logging.WARNING
+    assert reason in log.messages[-1]
+    assert log.records[-1].exc_info is None
+
+
+def test_unexpected_error_is_logged_and_retried(
+    light: FakeLight, waits: Callable[[int], list[float]], log: pytest.LogCaptureFixture
+) -> None:
+    light.connect_error = RuntimeError("bug")
+    delays = waits(2)
+    assert asyncio.run(monitor.run(CONFIG))
+    assert delays == [30, 60]
+    assert "RuntimeError: bug" in log.text
+
+
+def test_cycle_has_a_time_limit(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
+) -> None:
+    async def hang(**_: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(discovery, "find_device", hang)
+    monkeypatch.setattr(monitor, "CYCLE_LIMIT", 0.01)
+    assert not run_once()
+    assert "timed out" in log.text
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_signal_stops_a_scan(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, number: signal.Signals
+) -> None:
+    async def scan(**_: object) -> None:
+        # The second signal must not have an effect.
+        os.kill(os.getpid(), number)
+        os.kill(os.getpid(), number)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(discovery, "find_device", scan)
+    assert asyncio.run(monitor.run(CONFIG))
+    assert light.calls == []
+
+
+def test_signal_during_an_exchange_closes_the_connection(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
+) -> None:
+    write = light.write_gatt_char
+
+    async def write_and_stop(*args: object, **kwargs: object) -> None:
+        stop()
+        await write(*args, **kwargs)  # type: ignore[arg-type]
+
+    light.write_hangs = True
+    monkeypatch.setattr(light, "write_gatt_char", write_and_stop)
+    assert not run_once()  # The cycle is not complete.
+    assert light.writes == [REQUEST]
+    assert light.calls[-1] == ("disconnect",)
+    assert log.messages[-1] == "event=stopped"
+
+
+@pytest.mark.parametrize(("found", "code"), [(DEVICE, 0), (None, 1)])
+def test_monitor_once_command(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    found: object,
+    code: int,
+) -> None:
+    monkeypatch.setattr(discovery, "find_device", AsyncMock(return_value=found))
+    path = tmp_path / "pyfluval.toml"
+    path.write_text('address = "AA:BB:CC:DD:EE:FF"\ntime_zone = "America/Toronto"\n')
+    assert cli.main(["monitor", "--config", str(path), "--once"]) == code
+    assert len(light.writes) == (2 if found else 0)

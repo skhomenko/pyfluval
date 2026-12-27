@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -16,6 +17,7 @@ from pyfluval.protocol import (
     ProtocolError,
     Status,
     decode_status,
+    encode_clock,
 )
 
 SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
@@ -77,12 +79,11 @@ class _Connection:
 
 @asynccontextmanager
 async def _connect(device: BLEDevice, response_time: float) -> AsyncIterator[_Connection]:
-    """Connect and subscribe. The complete exchange must finish in ``response_time`` seconds."""
+    """Connect to the light. The complete exchange must finish in ``response_time`` seconds."""
     async with BleakClient(device) as client:
         connection = _Connection(client)
         try:
             async with asyncio.timeout(response_time):
-                await connection.subscribe()
                 yield connection
         except TimeoutError:
             raise TimeoutError(
@@ -99,6 +100,7 @@ async def read_status(device: BLEDevice, response_time: float = DEFAULT_RESPONSE
     and ``ProtocolError`` if the device has no Fluval service or the reply is not a valid status.
     """
     async with _connect(device, response_time) as connection:
+        await connection.subscribe()
         return await connection.read_status()
 
 
@@ -111,6 +113,7 @@ async def set_pro(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_TIM
     command but does not change to PRO mode.
     """
     async with _connect(device, response_time) as connection:
+        await connection.subscribe()
         previous = (await connection.read_status()).mode
         if previous != Mode.PRO:
             await connection.write(SET_PRO, "PRO command")
@@ -119,3 +122,20 @@ async def set_pro(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_TIM
                 name = mode.name if isinstance(mode, Mode) else f"unknown ({mode})"
                 raise ProtocolError(f"The light did not change to PRO mode. Its mode is {name}")
         return previous
+
+
+async def sync_clock(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_TIME) -> datetime:
+    """Connect to the light, set its clock to the local time of this computer, and disconnect.
+
+    Return the time that was sent. Its UTC offset is that of this computer and is not sent. The
+    light only acknowledges the write. Its clock cannot be read, so this does not verify that the
+    clock changed. It sends the command once and never repeats it.
+    Raise ``TimeoutError`` if the exchange takes longer than ``response_time`` seconds, and
+    ``ProtocolError`` if the device has no Fluval service or the year does not fit in the command.
+    """
+    async with _connect(device, response_time) as connection:
+        # Scanning and connecting can take many seconds, so take the time only now.
+        # The command has no fractions of a second.
+        now = datetime.now().astimezone().replace(microsecond=0)
+        await connection.write(encode_clock(now), "clock command")
+        return now

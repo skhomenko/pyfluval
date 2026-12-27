@@ -5,6 +5,7 @@ import asyncio
 import math
 import sys
 from collections.abc import Sequence
+from datetime import datetime
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
@@ -54,6 +55,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "mode", parents=[timeout, device], help="connect to a light and set its mode"
     )
     mode.add_argument("mode", choices=["pro"], help="the mode to set")
+    clock = commands.add_parser(
+        "clock", parents=[timeout, device], help="connect to a light and set its clock"
+    )
+    clock.add_argument(
+        "action", choices=["sync"], help="set the clock to the local time of this computer"
+    )
     return parser
 
 
@@ -93,6 +100,11 @@ def _print_mode_change(previous: Mode | int) -> None:
     print(f"Mode: PRO ({detail})")
 
 
+def _print_clock_sync(sent: datetime) -> None:
+    print(f"The light acknowledged the clock command: {sent:%Y-%m-%d %H:%M:%S} (UTC{sent:%:z})")
+    print("The clock of the light cannot be read, so the change is not verified.")
+
+
 async def _run(args: argparse.Namespace) -> int:
     if args.command == "scan":
         devices = await discovery.scan(args.timeout)
@@ -113,8 +125,10 @@ async def _run(args: argparse.Namespace) -> int:
         _print_services(await discovery.list_services(found))
     elif args.command == "status":
         _print_status(await client.read_status(found))
-    else:
+    elif args.command == "mode":
         _print_mode_change(await client.set_pro(found))
+    else:
+        _print_clock_sync(await client.sync_clock(found))
     return 0
 
 

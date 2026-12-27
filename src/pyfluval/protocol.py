@@ -1,11 +1,14 @@
 """Encode and decode Plant 4.0 messages. This module has no Bluetooth code."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import IntEnum
 
 STATUS_REQUEST = b"\xd0\xff"
 SET_PRO = b"\xd1\xa1\x01\x02"
 
+_CLOCK_HEADER = 0xCD
+_FIRST_YEAR = 2000  # The clock command sends the year as one byte, counted from this year.
 _STATUS_HEADER = 0xD2
 _MODE_KEY = 1
 
@@ -21,7 +24,7 @@ type Value = int | bool | bytes
 
 
 class ProtocolError(ValueError):
-    """The device does not follow the protocol that pyfluval knows."""
+    """The data does not fit the protocol that pyfluval knows."""
 
 
 class IncompleteMessageError(ProtocolError):
@@ -85,6 +88,29 @@ class _Reader:
         if major == _SIMPLE and argument in (_FALSE, _TRUE):
             return argument == _TRUE
         raise ProtocolError(f"Unsupported CBOR type {major}")
+
+
+def encode_clock(time: datetime) -> bytes:
+    """Encode the command that sets the clock of the light.
+
+    The command has no time zone, so ``time`` must be in the time zone of the light.
+    Raise ``ProtocolError`` if the year does not fit in the command.
+    """
+    year = time.year - _FIRST_YEAR
+    if not 0 <= year <= 0xFF:
+        raise ProtocolError(f"The clock command cannot contain the year {time.year}")
+    return bytes(
+        (
+            _CLOCK_HEADER,
+            year,
+            time.month,
+            time.day,
+            time.isoweekday(),
+            time.hour,
+            time.minute,
+            time.second,
+        )
+    )
 
 
 def decode_status(data: bytes) -> Status:

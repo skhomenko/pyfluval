@@ -1,7 +1,9 @@
 import asyncio
 import gc
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,6 +22,7 @@ MODE_ONLY_PRO = bytes.fromhex("d2 a1 01 02")
 
 REQUEST = b"\xd0\xff"
 PRO_COMMAND = b"\xd1\xa1\x01\x02"
+CLOCK_COMMAND = bytes.fromhex("cd 1a 0a 07 03 13 2a 00")
 
 FLUVAL_SERVICE = "0000fff0-0000-1000-8000-00805f9b34fb"
 OTHER_SERVICE = "0000aaaa-0000-1000-8000-00805f9b34fb"
@@ -94,9 +97,9 @@ class FakeLight:
         self.calls.append(
             ("write", characteristic.service_uuid, characteristic.uuid, data, response)
         )
-        assert self._notify is not None
-        for part in self.replies.pop(0) if self.replies else self.reply:
-            self._notify(None, bytearray(part))
+        if self._notify is not None:
+            for part in self.replies.pop(0) if self.replies else self.reply:
+                self._notify(None, bytearray(part))
         if self.write_hangs or data == self.hangs_on:
             await asyncio.Event().wait()
         if self.write_error:
@@ -309,6 +312,87 @@ def test_mode_command_accepts_only_pro(light: FakeLight, arguments: list[str]) -
     assert light.calls == []
 
 
+@pytest.fixture
+def clock(light: FakeLight, monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
+    """Set the local time to 2026-10-07 19:42:00 at UTC-04:00, and record when it is read."""
+
+    def now() -> datetime:
+        light.calls.append(("read the time",))
+        return datetime(2026, 10, 7, 19, 42, 0, 999_999)
+
+    mock = MagicMock()
+    mock.now.side_effect = now
+    monkeypatch.setattr(client, "datetime", mock)
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "XXX4")  # POSIX format: 4 hours behind UTC.
+        time.tzset()
+        yield mock
+    time.tzset()
+
+
+def test_sync_clock_takes_the_time_after_connecting_and_writes_once(
+    light: FakeLight, clock: MagicMock
+) -> None:
+    sent = asyncio.run(client.sync_clock(DEVICE))
+    assert sent.replace(tzinfo=None) == datetime(2026, 10, 7, 19, 42, 0)
+    assert sent.utcoffset() == timedelta(hours=-4)
+    assert light.calls == [
+        ("connect",),
+        ("read the time",),
+        ("write", FLUVAL_SERVICE, WRITE, CLOCK_COMMAND, True),
+        ("disconnect",),
+    ]
+
+
+def test_sync_clock_does_not_repeat_the_command_after_a_timeout(
+    light: FakeLight, clock: MagicMock
+) -> None:
+    light.write_hangs = True
+    with pytest.raises(TimeoutError, match="confirm the clock command"):
+        asyncio.run(client.sync_clock(DEVICE, response_time=0.01))
+    assert light.writes == [CLOCK_COMMAND]
+    assert light.calls[-1] == ("disconnect",)
+
+
+def test_clock_sync_command(
+    light: FakeLight, clock: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["clock", "sync", "--name", "Plant4.0_XXXXXX"]) == 0
+    assert capsys.readouterr().out == (
+        "The light acknowledged the clock command: 2026-10-07 19:42:00 (UTC-04:00)\n"
+        "The clock of the light cannot be read, so the change is not verified.\n"
+    )
+    assert light.writes == [CLOCK_COMMAND]
+
+
+def test_clock_sync_command_reports_write_error(
+    light: FakeLight, clock: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    light.write_error = BleakError("write failed")
+    assert cli.main(["clock", "sync", "--name", "Plant4.0_XXXXXX"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Error: write failed" in captured.err
+    assert light.writes == [CLOCK_COMMAND]
+
+
+def test_clock_sync_command_sends_nothing_if_the_year_does_not_fit(
+    light: FakeLight, clock: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock.now.side_effect = [datetime(1999, 12, 31)]
+    assert cli.main(["clock", "sync", "--name", "Plant4.0_XXXXXX"]) == 1
+    assert "year 1999" in capsys.readouterr().err
+    assert light.writes == []
+
+
+@pytest.mark.parametrize("arguments", [[], ["read"]])
+def test_clock_command_accepts_only_sync(light: FakeLight, arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["clock", *arguments, "--name", "Plant4.0_XXXXXX"])
+    assert error.value.code == 2
+    assert light.calls == []
+
+
 @pytest.mark.hardware
 def test_read_status_from_light() -> None:
     """Write one status request to the light. This does not change the mode or any setting."""
@@ -338,3 +422,26 @@ def test_set_pro_on_light() -> None:
         return (await client.read_status(device)).mode
 
     assert asyncio.run(set_and_read()) is Mode.PRO
+
+
+@pytest.mark.hardware
+def test_sync_clock_on_light() -> None:
+    """Write the local time to the clock of the light once. The mode and schedule must not change.
+
+    The light stays in its current mode.
+    """
+    name = os.environ.get("PYFLUVAL_TEST_NAME")
+    if not name or os.environ.get("PYFLUVAL_TEST_SYNC_CLOCK") != "1":
+        pytest.skip("Set PYFLUVAL_TEST_NAME, and PYFLUVAL_TEST_SYNC_CLOCK=1 to set the clock")
+
+    async def sync() -> None:
+        device = await discovery.find_device(name=name, scan_time=60)
+        assert device is not None, "Light not found"
+        before = await client.read_status(device)
+        await client.sync_clock(device)
+        after = await client.read_status(device)
+        # Do not let pytest print the values, because they contain the schedule.
+        unchanged = before.values == after.values
+        assert unchanged, "The status changed"
+
+    asyncio.run(sync())

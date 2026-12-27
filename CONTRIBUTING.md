@@ -42,13 +42,19 @@ PYFLUVAL_TEST_NAME=Plant4.0_XXXXXX uv run pytest -m hardware
 
 Replace the placeholder with the full name of your light. Without this variable, the tests are skipped.
 
-The test that can change the light needs a second variable, so that it does not run by accident:
+Each test that can change the light needs a second variable, so that it does not run by accident.
+
+This test sets PRO mode if needed and leaves the light in PRO mode. To test the change, set MANUAL in the app first:
 
 ```bash
 PYFLUVAL_TEST_NAME=Plant4.0_XXXXXX PYFLUVAL_TEST_SET_PRO=1 uv run pytest -m hardware
 ```
 
-It sets PRO mode if needed and leaves the light in PRO mode. To test the change, set MANUAL in the app first.
+This test sets the clock of the light to the local time of the computer, and does not change the mode. The computer must use the time zone of the light:
+
+```bash
+PYFLUVAL_TEST_NAME=Plant4.0_XXXXXX PYFLUVAL_TEST_SYNC_CLOCK=1 uv run pytest -m hardware
+```
 
 Rules for hardware tests:
 

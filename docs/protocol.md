@@ -66,11 +66,11 @@ If the results do not match the reports, capture the Bluetooth traffic of the of
 
 ## Open questions
 
-- What time does the clock have after a power cut? It was wrong after a cut of about 5 minutes. A reset to midnight fits the result, but it is not proven. Shorter and longer cuts are not tested.
+- What time does the clock have after a power cut? It was wrong after three cuts of about 1 minute and one of about 5 minutes. A reset to midnight fits these results, but it is not proven. Shorter and longer cuts are not tested.
 - Is there a way to read the clock? None of the reviewed notes describes one, and the status does not appear to contain it. Without it, a program cannot detect a wrong clock.
-- Can a power cut change the mode? The mode stayed PRO in one test. Pressing the power button changed it to MANUAL.
+- Can a power cut change the mode? The mode stayed PRO in four tests. Pressing the power button changed it to MANUAL.
 - What does key 2 mean? It is reported as power, but it was false while the light was on in PRO mode.
-- How accurate is the clock after the clock command? Only the light output at one time of day was checked. The weekday value was tested only on a Saturday.
+- How accurate is the clock after the clock command? Only the light output was checked, once around midday and three times in the evening. The weekday value was tested only on a Saturday.
 - Does the Bluetooth address stay the same after a power cut? The name and the macOS UUID stayed the same. The real address can only be checked on Linux.
 
 ## Verified findings
@@ -198,4 +198,33 @@ Key 13 is the PRO schedule. Its values matched the schedule in the app. The firs
 - **Identification:** the light had the same name and the same macOS UUID.
 - **Clock:** the light did not keep the correct time. Setting PRO mode did not repair the output. The clock command did.
 - **Clock command:** `CD`, then year minus 2000, month, day, ISO weekday (Monday is 1), hour, minute and second, each as one byte. For example, 2026-10-07 19:42:00 is `CD 1A 0A 07 03 13 2A 00`. The light confirmed the write, sent no notification in the next 3 seconds, and changed no key in the status.
-- **Recovery:** in this test, PRO mode alone was not enough. Recovery must also set the clock. pyfluval does not do this yet.
+- **Recovery:** in this test, PRO mode alone was not enough. Recovery must also set the clock. `pyfluval clock sync` sends this command.
+
+### 2026-12-26: `pyfluval clock sync` after a short power cut
+
+- **Light:** Plant 4.0. The firmware version is unknown.
+- **Computer:** macOS 26.7, `bleak` 3.1.0.
+- **Test steps:**
+  1. With the light in PRO mode and the app closed, read the status. Choose a time when the schedule requires light. In this test it required a dim light.
+  2. Unplug the light for about 1 minute and plug it in again. Keep the app closed until the end of the test.
+  3. Read the status, and compare the light output with the schedule.
+  4. Run `pyfluval clock sync` once, read the status, and check the light output.
+  5. Repeat steps 1 to 4 two times on the same evening. The app was open between the tests and closed during them.
+
+The table shows the first test. In the other two tests, the light was also off after the power cut and on after the command.
+
+In the first two tests, `clock sync` subscribed to `FFF1` before the write. In the third test, it used the final version, which only writes to `FFF2`.
+
+| Moment | Mode | Power button | Light output |
+| --- | --- | --- | --- |
+| Before the power cut | PRO | Not recorded | Dim, as the schedule required |
+| After the power cut | PRO | Green | Off |
+| After `pyfluval clock sync` | PRO | Not recorded | The same as before the power cut |
+
+**Results**
+
+- A power cut of about 1 minute is enough to make the clock wrong. This happened in all three tests.
+- `pyfluval clock sync` repaired the output in all three tests. The PRO command was not needed.
+- The light applies the clock command without a subscription to notifications.
+- No status key changed after the power cut or after the clock command. The mode and the schedule stayed the same.
+- The light output was checked by eye. The exact time of the clock is not verified.

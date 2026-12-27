@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pytest
 
 from pyfluval.protocol import (
@@ -7,6 +9,7 @@ from pyfluval.protocol import (
     Mode,
     ProtocolError,
     decode_status,
+    encode_clock,
 )
 
 # Synthetic values. {0: 14, 1: 2, 2: true, 3: 500, 8: 3 bytes, 13: 24 bytes}
@@ -19,6 +22,26 @@ def test_status_request() -> None:
 
 def test_set_pro() -> None:
     assert SET_PRO == b"\xd1\xa1\x01\x02"
+
+
+@pytest.mark.parametrize(
+    ("time", "message"),
+    [
+        (datetime(2026, 10, 7, 19, 42, 0), "cd 1a 0a 07 03 13 2a 00"),
+        (datetime(2026, 10, 5, 0, 0, 0), "cd 1a 0a 05 01 00 00 00"),  # Monday
+        (datetime(2026, 10, 11, 23, 59, 59), "cd 1a 0a 0b 07 17 3b 3b"),  # Sunday
+        (datetime(2000, 1, 1), "cd 00 01 01 06 00 00 00"),
+        (datetime(2255, 12, 31), "cd ff 0c 1f 01 00 00 00"),
+    ],
+)
+def test_encode_clock(time: datetime, message: str) -> None:
+    assert encode_clock(time) == bytes.fromhex(message)
+
+
+@pytest.mark.parametrize("year", [1999, 2256])
+def test_encode_clock_rejects_years_that_do_not_fit(year: int) -> None:
+    with pytest.raises(ProtocolError, match=f"year {year}"):
+        encode_clock(datetime(year, 1, 1))
 
 
 def test_decode_status() -> None:

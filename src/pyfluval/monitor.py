@@ -41,10 +41,14 @@ async def _run_cycle(config: Config) -> bool:
     return True
 
 
-async def _run_cycles(config: Config) -> None:
+async def _run_cycles(config: Config, stopping: asyncio.Event) -> None:
     retry_delay = config.retry_delay
     while True:
-        if await _run_cycle(config):
+        succeeded = await _run_cycle(config)
+        # An error during the cleanup can replace the cancellation, and then looks like a failure.
+        if stopping.is_set():
+            return
+        if succeeded:
             delay = config.interval
             retry_delay = config.retry_delay
         else:
@@ -63,13 +67,12 @@ async def run(config: Config, *, once: bool = False) -> bool:
     """
     task = asyncio.current_task()
     assert task is not None
-    stopping = False
+    stopping = asyncio.Event()
 
     def stop() -> None:
-        nonlocal stopping
         # A second cancellation could interrupt the disconnection.
-        if not stopping:
-            stopping = True
+        if not stopping.is_set():
+            stopping.set()
             task.cancel()
 
     loop = asyncio.get_running_loop()
@@ -84,13 +87,17 @@ async def run(config: Config, *, once: bool = False) -> bool:
             str(config.restore_pro).lower(),
         )
         if once:
-            return await _run_cycle(config)
-        await _run_cycles(config)
+            succeeded = await _run_cycle(config)
+        else:
+            await _run_cycles(config, stopping)
+            succeeded = True
     except asyncio.CancelledError:
-        if not stopping:
+        if not stopping.is_set():
             raise
-        _logger.info("event=stopped")
+        succeeded = not once
     finally:
         for number in signals:
             loop.remove_signal_handler(number)
-    return not once
+    if stopping.is_set():
+        _logger.info("event=stopped")
+    return succeeded

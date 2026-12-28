@@ -232,6 +232,81 @@ def test_signal_stops_a_scan(
     assert light.calls == []
 
 
+def test_signal_stops_the_monitor_if_the_cleanup_fails(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    waits: Callable[[int], list[float]],
+    log: pytest.LogCaptureFixture,
+) -> None:
+    scans = 0
+
+    async def scan(**_: object) -> None:
+        nonlocal scans
+        scans += 1
+        if scans > 1:
+            raise SystemExit("The monitor did not stop")
+        stop()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise BleakError("cannot stop the scan")
+
+    monkeypatch.setattr(discovery, "find_device", scan)
+    delays = waits(0)
+    assert asyncio.run(monitor.run(CONFIG))
+    assert scans == 1
+    assert delays == []
+    assert log.messages[-1] == "event=stopped"
+
+
+@pytest.mark.parametrize("cleanup", ["works", "fails", "hangs"])
+def test_cycle_limit_during_the_connection_setup_disconnects(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    log: pytest.LogCaptureFixture,
+    cleanup: str,
+) -> None:
+    light.setup_hangs = True
+    light.disconnect_error = BleakError("cleanup failed") if cleanup == "fails" else None
+    light.disconnect_hangs = cleanup == "hangs"
+    monkeypatch.setattr(client, "CLEANUP_LIMIT", 0.01, raising=False)
+    monkeypatch.setattr(monitor, "CYCLE_LIMIT", 0.01)
+    assert not run_once()
+    assert light.calls == [("connect",), ("disconnect",)]
+    # The cleanup must not hide the original error.
+    assert log.messages[-1] == "event=cycle_failed reason='the Bluetooth connection timed out'"
+
+
+def test_failed_connection_setup_disconnects(
+    light: FakeLight, log: pytest.LogCaptureFixture
+) -> None:
+    light.setup_error = BleakError("no services")
+    light.disconnect_error = BleakError("cleanup failed")
+    assert not run_once()
+    assert light.calls == [("connect",), ("disconnect",)]
+    assert log.messages[-1] == "event=cycle_failed reason='no services'"
+
+
+def test_failed_connection_needs_no_cleanup(light: FakeLight) -> None:
+    light.connect_error = TimeoutError()
+    assert not run_once()
+    assert light.calls == []
+
+
+def test_signal_during_the_connection_setup_disconnects(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
+) -> None:
+    async def find(**_: object) -> object:
+        asyncio.get_running_loop().call_later(0.01, stop)
+        return DEVICE
+
+    monkeypatch.setattr(discovery, "find_device", find)
+    light.setup_hangs = True
+    assert asyncio.run(monitor.run(CONFIG))
+    assert light.calls == [("connect",), ("disconnect",)]
+    assert log.messages[-1] == "event=stopped"
+
+
 def test_signal_during_an_exchange_closes_the_connection(
     light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
 ) -> None:

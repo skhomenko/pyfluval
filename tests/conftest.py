@@ -54,6 +54,11 @@ class FakeLight:
         self.reply: list[bytes] = [PRO_STATUS]
         self.replies: list[list[bytes]] = []
         self.connect_error: Exception | None = None
+        self.setup_hangs = False
+        self.setup_error: Exception | None = None
+        self.disconnect_error: Exception | None = None
+        self.disconnect_hangs = False
+        self.is_connected = False
         self.write_error: Exception | None = None
         self.subscribe_hangs = False
         self.write_hangs = False
@@ -61,19 +66,29 @@ class FakeLight:
         self.calls: list[tuple[object, ...]] = []
         self._notify: Callable[[object, bytearray], None] | None = None
 
-    async def __aenter__(self) -> "FakeLight":
+    async def connect(self) -> None:
         if self.connect_error:
             raise self.connect_error
         self.calls.append(("connect",))
-        return self
+        self.is_connected = True
+        # On macOS, bleak lists the services after it connects, and stays connected if this fails.
+        if self.setup_hangs:
+            await asyncio.Event().wait()
+        if self.setup_error:
+            raise self.setup_error
 
     @property
     def writes(self) -> list[object]:
         assert all(call[2] == WRITE for call in self.calls if call[0] == "write")
         return [call[3] for call in self.calls if call[0] == "write"]
 
-    async def __aexit__(self, *_: object) -> None:
+    async def disconnect(self) -> None:
         self.calls.append(("disconnect",))
+        if self.disconnect_hangs:
+            await asyncio.Event().wait()
+        if self.disconnect_error:
+            raise self.disconnect_error
+        self.is_connected = False
 
     async def start_notify(
         self,

@@ -28,6 +28,9 @@ WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
 
 DEFAULT_RESPONSE_TIME = 10.0
 
+# Longest time to disconnect after the connection setup failed.
+CLEANUP_LIMIT = 10.0
+
 _logger = logging.getLogger(__name__)
 
 
@@ -101,9 +104,32 @@ class _Connection:
 
 
 @asynccontextmanager
+async def _open(device: BLEDevice) -> AsyncIterator[BleakClient]:
+    """Connect to the device and always disconnect, also if the connection setup fails."""
+    client = BleakClient(device)
+    try:
+        await client.connect()
+    except BaseException:
+        # bleak lists the services after it connects. On macOS, it stays connected if that fails or
+        # is cancelled, and the light then accepts no other connection. On Linux, bleak already
+        # disconnects. A problem here must not replace the original error.
+        if client.is_connected:
+            try:
+                async with asyncio.timeout(CLEANUP_LIMIT):
+                    await client.disconnect()
+            except Exception as error:
+                _logger.warning("event=disconnect_failed reason=%r", str(error))
+        raise
+    try:
+        yield client
+    finally:
+        await client.disconnect()
+
+
+@asynccontextmanager
 async def _connect(device: BLEDevice, response_time: float) -> AsyncIterator[_Connection]:
     """Connect to the light. The complete exchange must finish in ``response_time`` seconds."""
-    async with BleakClient(device) as client:
+    async with _open(device) as client:
         connection = _Connection(client)
         try:
             async with asyncio.timeout(response_time):

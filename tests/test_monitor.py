@@ -3,7 +3,7 @@ import gc
 import logging
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, tzinfo
 from functools import partial
 from pathlib import Path
@@ -561,6 +561,28 @@ def test_signal_during_an_exchange_closes_the_connection(
     assert log.messages[-1] == "event=stopped"
 
 
+@pytest.fixture
+def other_handlers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> Iterator[None]:
+    """Use handlers that do not hide the address, and restore the logging setup after the test.
+
+    bleak adds such a handler to its own logger and logs at DEBUG level if BLEAK_LOGGING is set.
+    ``capsys`` must start first, so that it also captures the output of these handlers.
+    """
+    root = logging.getLogger()
+    level = root.level
+    for logger in (root, logging.getLogger("bleak")):
+        monkeypatch.setattr(logger, "handlers", [logging.StreamHandler()])
+    bleak = logging.getLogger("bleak")
+    bleak_level = bleak.level
+    bleak.setLevel(logging.DEBUG)
+    yield
+    bleak.setLevel(bleak_level)
+    root.setLevel(level)
+
+
+@pytest.mark.usefixtures("other_handlers")
 @pytest.mark.parametrize(("found", "code"), [(DEVICE, 0), (None, 1)])
 def test_monitor_once_command(
     light: FakeLight,
@@ -574,3 +596,46 @@ def test_monitor_once_command(
     path.write_text('address = "AA:BB:CC:DD:EE:FF"\ntime_zone = "America/Toronto"\n')
     assert cli.main(["monitor", "--config", str(path), "--once"]) == code
     assert len(light.writes) == (2 if found else 0)
+
+
+@pytest.mark.parametrize(
+    ("address", "variants"),
+    [
+        ("AA:BB:CC:DD:EE:FF", ["AA:BB:CC:DD:EE:FF", "dev_AA_BB_CC_DD_EE_FF", "aabbccddeeff"]),
+        (
+            "00000000-1111-2222-3333-44444444ABCD",
+            ["00000000-1111-2222-3333-44444444ABCD", "00000000-1111-2222-3333-44444444abcd"],
+        ),
+    ],
+)
+@pytest.mark.usefixtures("other_handlers")
+@pytest.mark.parametrize("error", [BleakError, RuntimeError])  # RuntimeError logs a traceback.
+def test_monitor_log_hides_the_address(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    address: str,
+    variants: list[str],
+    error: type[Exception],
+) -> None:
+    path = tmp_path / "pyfluval.toml"
+    path.write_text(f'address = "{address}"\ntime_zone = "America/Toronto"\n')
+    message = f"device {' '.join(variants)} not found"
+
+    async def connect() -> None:
+        logger = logging.getLogger("bleak.backends")
+        logger.debug("cached device 11:22:33:44:55:66")
+        logger.warning("bleak: %s", message)
+        raise error(message)
+
+    monkeypatch.setattr(light, "connect", connect)
+    assert cli.main(["monitor", "--config", str(path), "--once"]) == 1
+    output = capsys.readouterr().err
+    assert "event=cycle_failed" in output
+    assert "not found" in output
+    assert "[address]" in output
+    assert output.count("bleak: ") == 1
+    assert "cached device" not in output  # Debug messages can contain other addresses.
+    for variant in variants:
+        assert variant.removeprefix("dev_") not in output

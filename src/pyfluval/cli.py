@@ -5,6 +5,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import sys
 from collections.abc import Sequence
 from datetime import datetime
@@ -139,6 +140,20 @@ async def _run(args: argparse.Namespace) -> int:
     return 0
 
 
+class _PrivateFormatter(logging.Formatter):
+    """Hide the address of the light, because users can share their logs.
+
+    Errors and log messages from bleak can contain it, also with other separators.
+    """
+
+    def __init__(self, format_string: str, address: str) -> None:
+        super().__init__(format_string)
+        self._address = re.compile("[:_-]?".join(re.split("[:-]", address)), re.IGNORECASE)
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._address.sub("[address]", super().format(record))
+
+
 def _monitor(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
@@ -147,7 +162,14 @@ def _monitor(args: argparse.Namespace) -> int:
         return 2
     # systemd sets JOURNAL_STREAM. The journal adds its own time to each line.
     time = "" if "JOURNAL_STREAM" in os.environ else "%(asctime)s "
-    logging.basicConfig(level=logging.INFO, format=f"{time}%(levelname)s %(message)s")
+    handler = logging.StreamHandler()
+    handler.setFormatter(_PrivateFormatter(f"{time}%(levelname)s %(message)s", config.address))
+    # If BLEAK_LOGGING is set, bleak logs debug messages, which can contain other private data. The
+    # level of the root logger does not stop messages from other loggers, so the handler needs one.
+    handler.setLevel(logging.INFO)
+    # Remove all other handlers, because they do not hide the address. bleak also adds its own.
+    logging.getLogger("bleak").handlers.clear()
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
     return 0 if asyncio.run(monitor.run(config, once=args.once)) else 1
 
 

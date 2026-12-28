@@ -28,6 +28,7 @@ systemd/         Service unit for Linux (Phase 4).
 | Standard library for CLI, config and logging | `argparse`, `tomllib` and `logging` cover the needs without more dependencies. |
 | `clock sync` uses the local time of the computer | The clock command has no time zone, and Python uses the system time zone or `TZ`. A separate time zone setting is not needed. |
 | The monitor has a required `time_zone` setting | Servers often use UTC. The user does not have to change the time zone of the server. |
+| The monitor log hides the address of the light | Users can share their logs, and errors from `bleak` can contain the address. The log shows `[address]` instead. |
 | Time zone data comes from the operating system | macOS includes it, and Linux has it in the `tzdata` package. If a zone is missing, the monitor reports this and does not start. The `tzdata` package from PyPI is not needed. |
 | `bleak` is the only runtime dependency | The status uses only a few CBOR types. A small decoder in `protocol.py` covers them and reports any other type as an error. A CBOR library is not needed. |
 

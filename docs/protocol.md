@@ -71,7 +71,7 @@ If the results do not match the reports, capture the Bluetooth traffic of the of
 - Can a power cut change the mode? The mode stayed PRO in four tests. Pressing the power button changed it to MANUAL.
 - What does key 2 mean? It is reported as power, but it was false while the light was on in PRO mode.
 - How accurate is the clock after the clock command? Only the light output was checked, once around midday and three times in the evening. The weekday value was tested only on a Saturday.
-- Does the Bluetooth address stay the same after a power cut? The name and the macOS UUID stayed the same. The real address can only be checked on Linux.
+- Does the Bluetooth address stay the same after a power cut? The name and the macOS UUID stayed the same. The real address is visible on Linux, but it was not compared before and after a power cut yet.
 
 ## Verified findings
 
@@ -228,3 +228,41 @@ In the first two tests, `clock sync` subscribed to `FFF1` before the write. In t
 - The light applies the clock command without a subscription to notifications.
 - No status key changed after the power cut or after the clock command. The mode and the schedule stayed the same.
 - The light output was checked by eye. The exact time of the clock is not verified.
+
+### 2026-12-27: `pyfluval monitor --once`
+
+- **Light:** Plant 4.0. The firmware version is unknown.
+- **Computer:** macOS, selected by the macOS UUID.
+- **Test steps:**
+  1. Close the Fluval app. With the light in PRO mode, read the status, run `pyfluval monitor --once`, and read the status again.
+  2. Set MANUAL in the app, close the app, and repeat step 1.
+  3. Compare all keys between the reads.
+
+| Mode before | Commands sent | Mode after | Changed keys |
+| --- | --- | --- | --- |
+| PRO | Clock | PRO | None |
+| MANUAL | PRO, then clock | PRO | Only key 1 |
+
+**Results**
+
+- Both cycles succeeded in one connection. In MANUAL mode, the light confirmed PRO about 0.1 seconds after the command, and the whole exchange took less than 0.3 seconds after the first status.
+- After the MANUAL test, the light output matched the schedule. This was checked by eye.
+- The first attempt of step 1 did not find the light in the 30-second scan. The command reported this, sent nothing, and returned exit code 1. The next attempt found the light after about 18 seconds.
+
+### 2026-12-27: `pyfluval monitor` on Linux
+
+- **Light:** Plant 4.0. The firmware version is unknown.
+- **Computer:** Ubuntu Server 26.04, selected by the Bluetooth address. The signal was about -78 dBm. The system clock was synchronized, and the logs used UTC.
+- **Test steps:**
+  1. Close the Fluval app. Run `pyfluval scan`, then `pyfluval monitor --once` until it succeeds.
+  2. Run `pyfluval monitor` for about 12 minutes with an interval of 60 seconds and a retry delay of 10 to 30 seconds. Then press Ctrl+C.
+
+**Results**
+
+- `monitor --once` succeeded on the third attempt. The first two attempts found the light, but the connection timed out. They sent nothing and returned exit code 1.
+- The continuous monitor completed 9 of 11 cycles. The two failures came one after the other: the device was no longer known to the system, and then the connection timed out. The next attempt succeeded, about 2 minutes after the last success.
+- In the successful cycles, reading the mode took 10 to 22 seconds from the start of the cycle. This includes the scan.
+- All nine successful cycles reported PRO mode, so they sent only the clock. The light acknowledged each clock command. Each sent time was the correct local time for `America/Toronto`. The two failed cycles did not read the mode and sent nothing.
+- Ctrl+C during a wait stopped the monitor with exit code 0.
+- Not tested yet on Linux: restoring PRO mode, and a stop during an exchange.
+- Not tested yet on any system: recovery of the monitor after a power cut.

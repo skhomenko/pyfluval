@@ -1,0 +1,21 @@
+# Example settings for `pyfluval monitor`. Copy this file to pyfluval.toml and change the values.
+
+# Bluetooth address of the light, from `pyfluval scan`. On macOS, use the UUID that it shows.
+address = "AA:BB:CC:DD:EE:FF"
+
+# Time zone of the light. The time zone of the computer is not used.
+time_zone = "America/Toronto"
+
+# The settings below are optional. The values are the defaults. All times are in seconds.
+
+# Time between a successful cycle and the next one, at least 60.
+# After a short power cut, the light can be wrong for this long.
+interval = 3600
+
+# Set PRO mode if the light is in another mode.
+restore_pro = true
+
+# After a failure, wait this long before the next attempt. The delay doubles after each failure in
+# a row, up to the limit.
+retry_delay = 30
+retry_limit = 600

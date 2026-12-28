@@ -2,18 +2,23 @@
 
 import argparse
 import asyncio
+import logging
 import math
+import os
+import re
 import sys
 from collections.abc import Sequence
 from datetime import datetime
+from pathlib import Path
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak.backends.service import BleakGATTServiceCollection
 from bleak.exc import BleakError
 
-from pyfluval import client, discovery
-from pyfluval.protocol import Mode, ProtocolError, Status
+from pyfluval import client, discovery, monitor
+from pyfluval.config import ConfigError, load_config
+from pyfluval.protocol import Mode, ProtocolError, Status, mode_name
 
 
 def _positive_seconds(value: str) -> float:
@@ -61,6 +66,13 @@ def _build_parser() -> argparse.ArgumentParser:
     clock.add_argument(
         "action", choices=["sync"], help="set the clock to the local time of this computer"
     )
+    monitoring = commands.add_parser(
+        "monitor", help="keep a light in PRO mode with the correct clock, until stopped"
+    )
+    monitoring.add_argument(
+        "--config", type=Path, required=True, metavar="PATH", help="TOML file with the settings"
+    )
+    monitoring.add_argument("--once", action="store_true", help="run one cycle and exit")
     return parser
 
 
@@ -87,16 +99,12 @@ def _print_services(services: BleakGATTServiceCollection) -> None:
                 print(f"    Descriptor {descriptor.uuid} ({descriptor.description})")
 
 
-def _mode_name(mode: Mode | int) -> str:
-    return mode.name if isinstance(mode, Mode) else f"unknown ({mode})"
-
-
 def _print_status(status: Status) -> None:
-    print(f"Mode: {_mode_name(status.mode)}")
+    print(f"Mode: {mode_name(status.mode)}")
 
 
 def _print_mode_change(previous: Mode | int) -> None:
-    detail = "already set" if previous == Mode.PRO else f"was {_mode_name(previous)}"
+    detail = "already set" if previous == Mode.PRO else f"was {mode_name(previous)}"
     print(f"Mode: PRO ({detail})")
 
 
@@ -132,9 +140,44 @@ async def _run(args: argparse.Namespace) -> int:
     return 0
 
 
+class _PrivateFormatter(logging.Formatter):
+    """Hide the address of the light, because users can share their logs.
+
+    Errors and log messages from bleak can contain it, also with other separators.
+    """
+
+    def __init__(self, format_string: str, address: str) -> None:
+        super().__init__(format_string)
+        self._address = re.compile("[:_-]?".join(re.split("[:-]", address)), re.IGNORECASE)
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._address.sub("[address]", super().format(record))
+
+
+def _monitor(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+    except ConfigError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+    # systemd sets JOURNAL_STREAM. The journal adds its own time to each line.
+    time = "" if "JOURNAL_STREAM" in os.environ else "%(asctime)s "
+    handler = logging.StreamHandler()
+    handler.setFormatter(_PrivateFormatter(f"{time}%(levelname)s %(message)s", config.address))
+    # If BLEAK_LOGGING is set, bleak logs debug messages, which can contain other private data. The
+    # level of the root logger does not stop messages from other loggers, so the handler needs one.
+    handler.setLevel(logging.INFO)
+    # Remove all other handlers, because they do not hide the address. bleak also adds its own.
+    logging.getLogger("bleak").handlers.clear()
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    return 0 if asyncio.run(monitor.run(config, once=args.once)) else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line interface and return the exit code."""
     args = _build_parser().parse_args(argv)
+    if args.command == "monitor":
+        return _monitor(args)
     try:
         return asyncio.run(_run(args))
     except TimeoutError as error:

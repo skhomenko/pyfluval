@@ -1,9 +1,11 @@
 """Connect to a light and exchange messages."""
 
 import asyncio
-from collections.abc import AsyncIterator
+import logging
+import sys
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, tzinfo
 
 from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -18,6 +20,7 @@ from pyfluval.protocol import (
     Status,
     decode_status,
     encode_clock,
+    mode_name,
 )
 
 SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
@@ -25,6 +28,23 @@ NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
 WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
 
 DEFAULT_RESPONSE_TIME = 10.0
+
+# bleak has a limit for the connection itself, but not for all steps of the setup or its cleanup.
+CONNECT_LIMIT = 60.0
+CONNECT_CLEANUP_LIMIT = 20.0
+
+# Longest time to disconnect. On Linux, bleak waits up to 10 seconds after BlueZ replies to the
+# request, but it has no limit for the reply.
+DISCONNECT_LIMIT = 15.0
+
+# Disconnections that did not end in time. asyncio keeps only weak references to tasks.
+_late_disconnections: set[asyncio.Task[None]] = set()
+
+# bleak lists the services after it connects. On macOS, it stays connected if that fails or is
+# cancelled. On Linux, bleak disconnects, and a second attempt would use its closed session.
+_STAYS_CONNECTED_AFTER_FAILED_SETUP = sys.platform == "darwin"
+
+_logger = logging.getLogger(__name__)
 
 
 class _Connection:
@@ -76,11 +96,94 @@ class _Connection:
                 continue
             return status
 
+    async def set_pro(self) -> None:
+        """Send the PRO command once, and read the status to confirm the change."""
+        await self.write(SET_PRO, "PRO command")
+        _logger.info("event=pro_sent")
+        mode = (await self.read_status(skip_mode_only=True)).mode
+        if mode != Mode.PRO:
+            raise ProtocolError(
+                f"The light did not change to PRO mode. Its mode is {mode_name(mode)}"
+            )
+        _logger.info("event=pro_confirmed")
+
+    async def set_clock(self, time_zone: tzinfo | None = None) -> datetime:
+        """Send the current time once and return it. The default is the zone of this computer."""
+        # Scanning and connecting can take many seconds, so take the time only now.
+        # The command has no fractions of a second.
+        now = datetime.now().astimezone(time_zone).replace(microsecond=0)
+        await self.write(encode_clock(now), "clock command")
+        return now
+
+
+def _finish_late_disconnection(task: asyncio.Task[None]) -> None:
+    _late_disconnections.discard(task)
+    if not task.cancelled() and (failure := task.exception()):
+        _logger.warning(
+            "event=late_disconnect_failed reason=%r", str(failure) or type(failure).__name__
+        )
+
+
+async def _disconnect(client: BleakClient, error: BaseException | None = None) -> None:
+    """Disconnect within ``DISCONNECT_LIMIT``, also if the caller is cancelled meanwhile.
+
+    A cancellation is raised again at the end. A failure is only logged, because the exchange is
+    already complete or has its own ``error``, which must not be replaced. After the limit, the
+    task is cancelled but can still run, and it is unknown whether the light is still connected.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + DISCONNECT_LIMIT
+    task = asyncio.create_task(client.disconnect())
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done() and (remaining := deadline - loop.time()) > 0:
+        try:
+            # Unlike "await task", this does not cancel the task.
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError as cancelled:
+            cancellation = cancelled
+    if not task.done():
+        _late_disconnections.add(task)
+        task.add_done_callback(_finish_late_disconnection)
+        task.cancel()
+        _logger.warning("event=disconnect_failed reason='timed out, the light may be connected'")
+    elif task.cancelled():
+        _logger.warning("event=disconnect_failed reason='cancelled'")
+    elif failure := task.exception():
+        _logger.warning("event=disconnect_failed reason=%r", str(failure) or type(failure).__name__)
+    if cancellation:
+        if isinstance(error, Exception):
+            # The cancellation replaces this error, so log it here.
+            _logger.warning("event=exchange_failed reason=%r", str(error) or type(error).__name__)
+        raise cancellation
+
+
+@asynccontextmanager
+async def _open(device: BLEDevice) -> AsyncIterator[BleakClient]:
+    """Connect to the device and always disconnect, also if the connection setup fails."""
+    client = BleakClient(device)
+    try:
+        # The outer limit interrupts the cleanup in bleak if it hangs after the inner limit.
+        async with (
+            asyncio.timeout(CONNECT_LIMIT + CONNECT_CLEANUP_LIMIT),
+            asyncio.timeout(CONNECT_LIMIT),
+        ):
+            await client.connect()
+    except BaseException as error:
+        if _STAYS_CONNECTED_AFTER_FAILED_SETUP and client.is_connected:
+            await _disconnect(client, error)
+        raise
+    try:
+        yield client
+    except BaseException as error:
+        await _disconnect(client, error)
+        raise
+    await _disconnect(client)
+
 
 @asynccontextmanager
 async def _connect(device: BLEDevice, response_time: float) -> AsyncIterator[_Connection]:
     """Connect to the light. The complete exchange must finish in ``response_time`` seconds."""
-    async with BleakClient(device) as client:
+    async with _open(device) as client:
         connection = _Connection(client)
         try:
             async with asyncio.timeout(response_time):
@@ -116,11 +219,7 @@ async def set_pro(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_TIM
         await connection.subscribe()
         previous = (await connection.read_status()).mode
         if previous != Mode.PRO:
-            await connection.write(SET_PRO, "PRO command")
-            mode = (await connection.read_status(skip_mode_only=True)).mode
-            if mode != Mode.PRO:
-                name = mode.name if isinstance(mode, Mode) else f"unknown ({mode})"
-                raise ProtocolError(f"The light did not change to PRO mode. Its mode is {name}")
+            await connection.set_pro()
         return previous
 
 
@@ -134,8 +233,34 @@ async def sync_clock(device: BLEDevice, response_time: float = DEFAULT_RESPONSE_
     ``ProtocolError`` if the device has no Fluval service or the year does not fit in the command.
     """
     async with _connect(device, response_time) as connection:
-        # Scanning and connecting can take many seconds, so take the time only now.
-        # The command has no fractions of a second.
-        now = datetime.now().astimezone().replace(microsecond=0)
-        await connection.write(encode_clock(now), "clock command")
-        return now
+        return await connection.set_clock()
+
+
+async def repair(
+    device: BLEDevice,
+    time_zone: tzinfo,
+    *,
+    restore_pro: bool = True,
+    response_time: float = DEFAULT_RESPONSE_TIME,
+    on_repaired: Callable[[], None] | None = None,
+) -> None:
+    """Set PRO mode if needed and set the clock, in one connection.
+
+    The clock gets the current time in ``time_zone``, also if ``restore_pro`` is false and the
+    light stays in another mode. Each command is sent once and never repeated. This logs each
+    action when it is done, so that the log is complete if a later step fails.
+    Raise the same errors as ``set_pro`` and ``sync_clock``.
+
+    This calls ``on_repaired`` before it disconnects. A caller can then know that the repair is
+    complete, also if it is cancelled during the disconnection.
+    """
+    async with _connect(device, response_time) as connection:
+        await connection.subscribe()
+        mode = (await connection.read_status()).mode
+        _logger.info("event=mode_read mode=%r", mode_name(mode))
+        if mode != Mode.PRO and restore_pro:
+            await connection.set_pro()
+        sent = await connection.set_clock(time_zone)
+        _logger.info("event=clock_sent time=%s", sent.isoformat())
+        if on_repaired is not None:
+            on_repaired()

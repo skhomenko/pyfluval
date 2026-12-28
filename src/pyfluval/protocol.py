@@ -39,6 +39,11 @@ class Mode(IntEnum):
     PRO = 2
 
 
+def mode_name(mode: Mode | int) -> str:
+    """Return the name of a mode, also for a value that is not in ``Mode``."""
+    return mode.name if isinstance(mode, Mode) else f"unknown ({mode})"
+
+
 @dataclass(frozen=True)
 class Status:
     """Status of the light."""

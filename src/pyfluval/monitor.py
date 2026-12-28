@@ -10,22 +10,41 @@ from pyfluval import client, discovery
 from pyfluval.config import Config
 from pyfluval.protocol import ProtocolError
 
-# Each step of a cycle has its own shorter limit. This one covers the cleanup in bleak, which has
-# no limit in some cases, so that a Bluetooth problem cannot block the monitor.
-CYCLE_LIMIT = 120.0
+# The scan stops after 30 seconds, but bleak has no limit for starting and stopping it. The other
+# steps have their limits in the client, so that no limit here can interrupt the disconnection.
+SCAN_LIMIT = 60.0
+
+# After the scan limit or a signal, bleak cleans up. If this takes longer, a second cancellation
+# interrupts it. The disconnection has its own limit and is never interrupted.
+CLEANUP_LIMIT = 20.0
 
 _logger = logging.getLogger(__name__)
 
 
 async def _run_cycle(config: Config) -> bool:
-    """Find the light and repair it once. Log a failure and return whether the cycle succeeded."""
+    """Find the light and repair it once. Log a failure and return whether the cycle succeeded.
+
+    A cancellation after the repair does not change the result, so this returns normally. Only
+    ``run`` may use this, because it checks for a cancellation by its caller.
+    """
+    repaired = False
+
+    def on_repaired() -> None:
+        nonlocal repaired
+        repaired = True
+
     try:
-        async with asyncio.timeout(CYCLE_LIMIT):
+        async with asyncio.timeout(SCAN_LIMIT + CLEANUP_LIMIT), asyncio.timeout(SCAN_LIMIT):
             device = await discovery.find_device(address=config.address)
-            if device is None:
-                _logger.warning("event=light_not_found")
-                return False
-            await client.repair(device, config.time_zone, restore_pro=config.restore_pro)
+        if device is None:
+            _logger.warning("event=light_not_found")
+            return False
+        await client.repair(
+            device, config.time_zone, restore_pro=config.restore_pro, on_repaired=on_repaired
+        )
+    except asyncio.CancelledError:
+        if not repaired:
+            raise
     except (BleakError, ProtocolError, OSError) as error:  # TimeoutError is an OSError.
         reason = str(error)
         if not reason:
@@ -41,13 +60,16 @@ async def _run_cycle(config: Config) -> bool:
     return True
 
 
-async def _run_cycles(config: Config, stopping: asyncio.Event) -> None:
+async def _run_cycles(config: Config) -> None:
+    task = asyncio.current_task()
+    assert task is not None
     retry_delay = config.retry_delay
     while True:
         succeeded = await _run_cycle(config)
-        # An error during the cleanup can replace the cancellation, and then looks like a failure.
-        if stopping.is_set():
-            return
+        # A cycle can end normally after a cancellation: with a success if only the disconnection
+        # was left, or with a failure if an error during the cleanup replaced the cancellation.
+        if task.cancelling():
+            raise asyncio.CancelledError
         if succeeded:
             delay = config.interval
             retry_delay = config.retry_delay
@@ -64,40 +86,48 @@ async def run(config: Config, *, once: bool = False) -> bool:
     With ``once``, run one cycle and return whether it succeeded. Without it, return ``True``
     after a signal. A signal also stops a scan, a wait, or an exchange with the light, and the
     connection is closed first. This must run in the main thread.
+
+    If the caller cancels this, it closes the connection and raises ``CancelledError``, also if a
+    signal arrived or the cycle succeeded.
     """
-    task = asyncio.current_task()
-    assert task is not None
-    stopping = asyncio.Event()
+    caller = asyncio.current_task()
+    assert caller is not None
+    earlier_cancellations = caller.cancelling()
+    stopping = False
 
     def stop() -> None:
-        # A second cancellation could interrupt the disconnection.
-        if not stopping.is_set():
-            stopping.set()
-            task.cancel()
+        # Ignore more signals. The first one already stops the monitor.
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            work.cancel()
+            loop.call_later(CLEANUP_LIMIT, work.cancel)  # No effect if the task is done.
 
+    _logger.info(
+        "event=started time_zone=%s interval_seconds=%d restore_pro=%s",
+        config.time_zone,
+        config.interval,
+        str(config.restore_pro).lower(),
+    )
     loop = asyncio.get_running_loop()
+    # A signal cancels only this task, and not the task of the caller.
+    work: asyncio.Task[bool | None] = asyncio.create_task(
+        _run_cycle(config) if once else _run_cycles(config)
+    )
     signals = (signal.SIGTERM, signal.SIGINT)
     for number in signals:
         loop.add_signal_handler(number, stop)
     try:
-        _logger.info(
-            "event=started time_zone=%s interval_seconds=%d restore_pro=%s",
-            config.time_zone,
-            config.interval,
-            str(config.restore_pro).lower(),
-        )
-        if once:
-            succeeded = await _run_cycle(config)
-        else:
-            await _run_cycles(config, stopping)
-            succeeded = True
+        succeeded = bool(await work)
     except asyncio.CancelledError:
-        if not stopping.is_set():
+        if not stopping:
             raise
-        succeeded = not once
+        succeeded = not once  # The check below finds a cancellation by the caller.
     finally:
         for number in signals:
             loop.remove_signal_handler(number)
-    if stopping.is_set():
+    if caller.cancelling() > earlier_cancellations:
+        raise asyncio.CancelledError
+    if stopping:
         _logger.info("event=stopped")
     return succeeded

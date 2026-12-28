@@ -58,6 +58,8 @@ class FakeLight:
         self.setup_error: Exception | None = None
         self.disconnect_error: Exception | None = None
         self.disconnect_hangs = False
+        self.disconnect_time = 0.0
+        self.on_disconnect: Callable[[], object] = lambda: None
         self.is_connected = False
         self.write_error: Exception | None = None
         self.subscribe_hangs = False
@@ -84,6 +86,9 @@ class FakeLight:
 
     async def disconnect(self) -> None:
         self.calls.append(("disconnect",))
+        self.on_disconnect()
+        if self.disconnect_time:
+            await asyncio.sleep(self.disconnect_time)
         if self.disconnect_hangs:
             await asyncio.Event().wait()
         if self.disconnect_error:

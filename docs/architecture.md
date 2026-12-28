@@ -50,11 +50,15 @@ The monitor runs the first cycle when it starts, so a start at boot also repairs
 4. Set the clock to the current time in the configured time zone.
 5. Disconnect, so that the mobile app can connect.
 
-All steps after the scan use one connection, because connecting often fails on a weak signal. A cycle has a time limit, so that a Bluetooth problem cannot block the monitor.
+All steps after the scan use one connection, because connecting often fails on a weak signal. The scan, the connection, the exchange and the disconnection each have their own time limit, so that a Bluetooth problem cannot block the monitor. No other limit interrupts the disconnection.
 
 After a success, the monitor waits for `interval` (default: 1 hour). After a failure, it waits for `retry_delay` (30 seconds) and doubles the delay after each failure in a row, up to `retry_limit` (10 minutes). A success resets the delay. An unavailable light is a normal failure: the monitor logs a warning and continues.
 
-SIGTERM and SIGINT stop the monitor during a scan, an exchange or a wait. It closes the connection first.
+SIGTERM and SIGINT stop the monitor during a scan, an exchange or a wait. It closes the connection first. A signal during the disconnection does not change the result of the exchange. If the cleanup hangs, the monitor waits for it for up to about 35 seconds. The process can need longer to exit, because `asyncio.run()` then cancels the remaining tasks and waits for them without a limit. The `systemd` unit must therefore allow more than 35 seconds, and must stop the process by force after that.
+
+If the disconnection takes longer than 15 seconds, the monitor logs a warning and continues. It is then unknown whether the light is still connected. If it is, the mobile app cannot connect.
+
+**Known limitation on macOS:** if the time limit of the connection ends while `bleak` is still connecting, `bleak` does not cancel the connection request. The light can then stay connected until the monitor stops. This is unlikely, because `bleak` has its own shorter limit for the connection. It must be fixed in `bleak`.
 
 **Why the clock is set in each cycle:** the light can lose the correct time in a power cut and stay in PRO mode (see [protocol.md](protocol.md)). The status does not show the clock, so the monitor cannot detect this. A short power cut between two cycles is also not visible. `interval` is therefore the longest normal time until the light is repaired.
 

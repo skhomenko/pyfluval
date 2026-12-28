@@ -1,9 +1,11 @@
 import asyncio
+import gc
 import logging
 import os
 import signal
 from collections.abc import Callable
 from datetime import UTC, datetime, tzinfo
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
@@ -29,6 +31,7 @@ from pyfluval.config import Config
 
 TORONTO = ZoneInfo("America/Toronto")
 CONFIG = Config(address=DEVICE.address, time_zone=TORONTO)
+LIMITS = [(monitor, "SCAN_LIMIT"), (client, "CONNECT_LIMIT")]
 
 
 @pytest.fixture(autouse=True)
@@ -205,14 +208,14 @@ def test_unexpected_error_is_logged_and_retried(
     assert "RuntimeError: bug" in log.text
 
 
-def test_cycle_has_a_time_limit(
+def test_scan_has_a_time_limit(
     light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
 ) -> None:
     async def hang(**_: object) -> None:
         await asyncio.Event().wait()
 
     monkeypatch.setattr(discovery, "find_device", hang)
-    monkeypatch.setattr(monitor, "CYCLE_LIMIT", 0.01)
+    monkeypatch.setattr(monitor, "SCAN_LIMIT", 0.01)
     assert not run_once()
     assert "timed out" in log.text
 
@@ -259,8 +262,240 @@ def test_signal_stops_the_monitor_if_the_cleanup_fails(
     assert log.messages[-1] == "event=stopped"
 
 
+@pytest.fixture
+def macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "_STAYS_CONNECTED_AFTER_FAILED_SETUP", True, raising=False)
+
+
+def run_with_limit(*, once: bool) -> bool:
+    """Run the monitor. Fail instead of waiting forever if it does not stop."""
+
+    async def run() -> bool:
+        limit = asyncio.timeout(2)
+        try:
+            async with limit:
+                return await monitor.run(CONFIG, once=once)
+        finally:
+            assert not limit.expired(), "The monitor did not stop"
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("disconnect", ["works", "fails", "hangs"])
+def test_time_limit_during_an_exchange_disconnects(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    log: pytest.LogCaptureFixture,
+    disconnect: str,
+) -> None:
+    light.write_hangs = True
+    light.disconnect_error = BleakError("cleanup failed") if disconnect == "fails" else None
+    light.disconnect_hangs = disconnect == "hangs"
+    monkeypatch.setattr(client, "DISCONNECT_LIMIT", 0.01)
+    monkeypatch.setattr(client, "repair", partial(client.repair, response_time=0.01))
+    assert not run_with_limit(once=True)
+    assert light.calls[-1] == ("disconnect",)
+    assert "timed out after 0.01 seconds" in log.messages[-1]
+
+
+def test_disconnect_error_does_not_hide_the_original_error(
+    light: FakeLight, log: pytest.LogCaptureFixture
+) -> None:
+    light.reply = [b"\xd3\x00"]
+    light.disconnect_error = BleakError("cleanup failed")
+    assert not run_once()
+    assert log.messages[-2] == "event=disconnect_failed reason='cleanup failed'"
+    assert "Expected a status message" in log.messages[-1]
+
+
+@pytest.mark.usefixtures("set_time")
+def test_disconnect_error_after_a_complete_exchange_is_only_a_warning(
+    light: FakeLight, log: pytest.LogCaptureFixture
+) -> None:
+    light.disconnect_error = BleakError("cleanup failed")
+    assert run_once()
+    assert light.writes == [REQUEST, CLOCK_COMMAND]
+    assert log.messages[-2] == "event=disconnect_failed reason='cleanup failed'"
+
+
+@pytest.mark.usefixtures("set_time")
+@pytest.mark.parametrize("once", [True, False])
+def test_signal_during_the_disconnection_keeps_the_success(
+    light: FakeLight, log: pytest.LogCaptureFixture, once: bool
+) -> None:
+    light.on_disconnect = stop
+    light.disconnect_time = 0.02
+    assert run_with_limit(once=once)
+    assert not light.is_connected
+    assert light.writes == [REQUEST, CLOCK_COMMAND]
+    assert log.messages[-2:] == ["event=cycle_succeeded", "event=stopped"]
+
+
+def test_signal_during_the_disconnection_keeps_the_error(
+    light: FakeLight, log: pytest.LogCaptureFixture
+) -> None:
+    light.reply = [b"\xd3\x00"]
+    light.on_disconnect = stop
+    light.disconnect_time = 0.02
+    assert not run_with_limit(once=True)
+    assert not light.is_connected
+    assert "Expected a status message" in log.text
+    assert log.messages[-1] == "event=stopped"
+
+
+@pytest.mark.usefixtures("set_time")
+@pytest.mark.parametrize("complete", [True, False])
+def test_slow_disconnection_does_not_change_the_result(
+    light: FakeLight,
+    monkeypatch: pytest.MonkeyPatch,
+    log: pytest.LogCaptureFixture,
+    complete: bool,
+) -> None:
+    for module, name in LIMITS:
+        monkeypatch.setattr(module, name, 0.05)
+    light.disconnect_time = 0.1
+    if not complete:
+        light.reply = [b"\xd3\x00"]
+    assert run_once() == complete
+    assert not light.is_connected
+    assert ("event=cycle_succeeded" if complete else "Expected a status") in log.messages[-1]
+
+
+def test_stopped_monitor_does_not_cancel_its_caller(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scan(**_: object) -> None:
+        stop()
+        await asyncio.Event().wait()
+
+    async def run() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        assert await monitor.run(CONFIG)
+        assert task.cancelling() == 0
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(discovery, "find_device", scan)
+    monkeypatch.setattr(monitor, "CLEANUP_LIMIT", 0.01)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("with_signal", [False, True])
+@pytest.mark.parametrize("once", [False, True])
+def test_caller_can_cancel_the_monitor_during_the_disconnection(
+    light: FakeLight, once: bool, with_signal: bool
+) -> None:
+    async def run() -> None:
+        task = asyncio.create_task(monitor.run(CONFIG, once=once))
+
+        def cancel() -> None:
+            if with_signal:
+                stop()
+                # The signal handler runs in the event loop, so let it run first.
+                asyncio.get_running_loop().call_later(0.01, task.cancel)
+            else:
+                task.cancel()
+
+        light.on_disconnect = cancel
+        light.disconnect_time = 0.05
+        done, _ = await asyncio.wait({task}, timeout=2)
+        assert done
+        assert task.cancelled()
+
+    asyncio.run(run())
+    assert not light.is_connected
+    assert [call[0] for call in light.calls].count("connect") == 1
+
+
+def test_timeout_of_the_caller_during_the_disconnection_is_raised(light: FakeLight) -> None:
+    async def run() -> None:
+        light.disconnect_time = 0.05
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.02):
+                await client.repair(DEVICE, TORONTO)
+
+    asyncio.run(run())
+    assert not light.is_connected
+
+
+def test_late_disconnection_error_is_retrieved(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
+) -> None:
+    problems: list[dict[str, object]] = []
+
+    async def disconnect() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.02)
+            raise BleakError("late failure")
+
+    async def run() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda _, info: problems.append(info))
+        await client.repair(DEVICE, TORONTO)
+        gc.collect()  # The task must survive without a reference from the caller.
+        await asyncio.sleep(0.05)
+        gc.collect()
+
+    monkeypatch.setattr(light, "disconnect", disconnect)
+    monkeypatch.setattr(client, "DISCONNECT_LIMIT", 0.01)
+    asyncio.run(run())
+    assert problems == []
+    assert "late failure" in log.messages[-1]
+    assert not client._late_disconnections
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_cleanup_that_hangs_in_the_scan_is_interrupted(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, stopped: bool
+) -> None:
+    async def scan(**_: object) -> None:
+        if stopped:
+            stop()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(discovery, "find_device", scan)
+    monkeypatch.setattr(monitor, "CLEANUP_LIMIT", 0.01, raising=False)
+    if not stopped:
+        monkeypatch.setattr(monitor, "SCAN_LIMIT", 0.01)
+    assert run_with_limit(once=not stopped) == stopped
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_cleanup_that_hangs_in_the_connection_setup_is_interrupted(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch, stopped: bool
+) -> None:
+    async def connect() -> None:
+        if stopped:
+            stop()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(light, "connect", connect)
+    monkeypatch.setattr(monitor, "CLEANUP_LIMIT", 0.01)
+    if not stopped:
+        monkeypatch.setattr(client, "CONNECT_LIMIT", 0.01)
+        monkeypatch.setattr(client, "CONNECT_CLEANUP_LIMIT", 0.01)
+    assert run_with_limit(once=not stopped) == stopped
+
+
+def test_failed_setup_is_left_to_bleak_on_linux(
+    light: FakeLight, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "_STAYS_CONNECTED_AFTER_FAILED_SETUP", False, raising=False)
+    light.setup_error = BleakError("no services")
+    assert not run_once()
+    assert light.calls == [("connect",)]
+
+
+@pytest.mark.usefixtures("macos")
 @pytest.mark.parametrize("cleanup", ["works", "fails", "hangs"])
-def test_cycle_limit_during_the_connection_setup_disconnects(
+def test_time_limit_during_the_connection_setup_disconnects(
     light: FakeLight,
     monkeypatch: pytest.MonkeyPatch,
     log: pytest.LogCaptureFixture,
@@ -269,14 +504,15 @@ def test_cycle_limit_during_the_connection_setup_disconnects(
     light.setup_hangs = True
     light.disconnect_error = BleakError("cleanup failed") if cleanup == "fails" else None
     light.disconnect_hangs = cleanup == "hangs"
-    monkeypatch.setattr(client, "CLEANUP_LIMIT", 0.01, raising=False)
-    monkeypatch.setattr(monitor, "CYCLE_LIMIT", 0.01)
+    monkeypatch.setattr(client, "DISCONNECT_LIMIT", 0.01)
+    monkeypatch.setattr(client, "CONNECT_LIMIT", 0.01)
     assert not run_once()
     assert light.calls == [("connect",), ("disconnect",)]
     # The cleanup must not hide the original error.
     assert log.messages[-1] == "event=cycle_failed reason='the Bluetooth connection timed out'"
 
 
+@pytest.mark.usefixtures("macos")
 def test_failed_connection_setup_disconnects(
     light: FakeLight, log: pytest.LogCaptureFixture
 ) -> None:
@@ -293,6 +529,7 @@ def test_failed_connection_needs_no_cleanup(light: FakeLight) -> None:
     assert light.calls == []
 
 
+@pytest.mark.usefixtures("macos")
 def test_signal_during_the_connection_setup_disconnects(
     light: FakeLight, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
 ) -> None:
